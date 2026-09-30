@@ -104,5 +104,20 @@ class PlaybackTests(unittest.TestCase):
         self.assertTrue(any('0:04.0' in label for label in labels))
         self.assertEqual(self.errors,[])
 
+    def test_rotation_saved_and_export_progress_bar(self):
+        w=self.window;core.select(w.project,w.project['records'][0],1)
+        w.show_record(w.project['records'][0],1);w.rotate_current(90)
+        self.assertEqual(w.current['rotation'],90)
+        self.assertEqual(w.project['selections']['2020-02-01']['rotation'],90)
+        self.assertEqual(w.project['selections']['2020-02-01']['start_seconds'],1)
+        w.rotate_current(180);self.assertEqual(w.current['rotation'],270)
+        w.rotate_current(0,reset=True);self.assertEqual(w.current['rotation'],0)
+        dialog=ImportProgress('Exporting',w)
+        dialog.update_progress('Rendered 12 of 31 days — 2020-02-12')
+        self.assertEqual(dialog.bar.value(),12);self.assertEqual(dialog.bar.maximum(),32)
+        dialog.update_progress('Assembling the monthly video…');self.assertEqual(dialog.bar.value(),12)
+        dialog.update_progress('Export complete');self.assertEqual(dialog.bar.value(),100)
+        dialog.accept()
+
 
 if __name__=='__main__':unittest.main()

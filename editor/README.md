@@ -7,7 +7,13 @@ Run `editor\Start-Editor.cmd` from this repository on Windows. It uses the repos
 3. The left pane groups each day into horizontally scrolling videos and photos. Videos show their duration (minutes:seconds); hover for the exact duration. Mouse wheel scrolls a media row horizontally; use the outer scrollbar for other days. Green items labelled Selected are used in the timeline. Undated files appear under Uncategorised.
 4. Click any video to inspect it. Drag the blue fixed one-second window or enter an exact start time. **Play 1 second** renders an accurate preview including audio and the timestamp. **Use for this day** replaces that day's selection and locks your manual choice. Unlock a timeline day to allow automatic replacement.
 5. Click a timeline day, then **Play timeline from selected day** or the triangular Play icon. A cached 540p preview is rendered first, including eased photo zoom, timestamps, and missing-day cards. The icon switches to Pause during playback. Scrubbing decodes a still frame in the background; paused and stopped previews retain their image. Photos appear immediately without rendering a video first.
-6. **Export month** offers 1920×1080, 2560×1440 (2K), or 3840×2160 (4K). Movies and selection CSVs are written below the chosen folder as `resolution\year\YYYY-MM.mp4`. Existing exports are retained with a previous timestamp before replacement.
+6. **Export month** offers 1920×1080, 2560×1440 (2K), or 3840×2160 (4K). A progress dialog counts completed days, then shows assembly and verification; it reaches 100% only on completion. Movies and selection CSVs are written below the chosen folder as `resolution\year\YYYY-MM.mp4`. Existing exports are retained with a previous timestamp before replacement.
+
+### Rotation
+
+Select a photo or video in either pane, then use **Rotate left 90°**, **Rotate right 90°**, or **Rotate 180°** below the preview. Each click rotates further; **Reset rotation** restores the original displayed orientation. Changes appear in the still preview, playback, thumbnails, and exports; timestamps stay upright. Existing camera orientation metadata is applied first. Original files are untouched.
+
+For media already in the timeline, rotation is saved immediately and the day is locked against automatic replacement. For other media, choose **Use for this day** to add it after rotating. Rotation survives project reopening and reimporting folders.
 
 Drag the horizontal and vertical dividers to resize the panels. The initial upper/lower split is approximately 70/30. Projects autosave after edits and preserve all monthly selections, manual locks, imported sources, and dates. Open project resumes editing. Original media is never renamed or modified.
 

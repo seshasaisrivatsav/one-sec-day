@@ -32,7 +32,7 @@ BASE = Path(__file__).resolve().parent
 PHOTO = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".tif", ".tiff", ".webp"}
 VIDEO = {".mp4", ".mov", ".m4v", ".avi", ".mts", ".m2ts", ".mkv", ".3gp"}
 RAW = {".arw", ".cr2", ".cr3", ".nef", ".dng", ".raf", ".orf", ".rw2"}
-FIELDS = ["day", "kind", "source", "path", "capture_local", "start_seconds", "date_source", "warnings"]
+FIELDS = ["day", "kind", "source", "path", "capture_local", "start_seconds", "date_source", "warnings", "rotation"]
 
 
 def emit(message):
@@ -419,6 +419,17 @@ def open_photo(path):
         return image.convert("RGB").copy()
 
 
+def rotation_degrees(row):
+    value = int(row.get('rotation') or 0)
+    if value not in (0, 90, 180, 270):
+        raise ValueError('Rotation must be 0, 90, 180, or 270 clockwise degrees.')
+    return value
+
+
+def rotation_filter(row):
+    return {0:'', 90:'transpose=clock,', 180:'hflip,vflip,', 270:'transpose=cclock,'}[rotation_degrees(row)]
+
+
 def photo_frames(row, cfg):
     w, h, fps = cfg["width"], cfg["height"], cfg["fps"]
     caption = caption_layer(timestamp_text(row), w, h)
@@ -433,6 +444,8 @@ def photo_frames(row, cfg):
             yield image
         return
     original = open_photo(row["path"])
+    if rotation_degrees(row):
+        original = original.rotate(-rotation_degrees(row), expand=True)
     small = ImageOps.fit(original, (max(2, w//4), max(2, h//4)), method=Image.Resampling.LANCZOS)
     background = small.filter(ImageFilter.GaussianBlur(max(4, h/70))).resize((w, h))
     background = Image.blend(background, Image.new("RGB", (w, h), "black"), .24)
@@ -507,7 +520,7 @@ def render_video(row, cfg, target, info):
         filters = (
             f"[0:{stream['index']}]setpts=PTS-STARTPTS,{color}fps={fps},"
             f"tpad=stop_mode=clone:stop_duration=1,trim=end_frame={fps},setpts=N/({fps}*TB),"
-            "scale=w=trunc(iw*sar/2)*2:h=ih,setsar=1,split=2[bg][fg];"
+            f"scale=w=trunc(iw*sar/2)*2:h=ih,setsar=1,{rotation_filter(row)}split=2[bg][fg];"
             f"[bg]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
             "boxblur=20:2[blur];"
             f"[fg]scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2[fit];"
@@ -583,7 +596,8 @@ def check_video(path, expected_frames):
         raise RuntimeError(f"Output verification failed: {frames} frames, {duration:.4f}s.")
 
 
-def render(cfg, month=None):
+def render(cfg, month=None, progress=None):
+    progress = progress or (lambda message: None)
     doctor()
     out = Path(cfg["output"])
     records = load_catalog(cfg)
@@ -600,6 +614,7 @@ def render(cfg, month=None):
         cache = out / ".segments"
         cache.mkdir(exist_ok=True)
         segments = []
+        progress(f'Rendered 0 of {len(rows)} days — preparing {current}')
         for row in rows:
             emit(f"{row['day']}  {row['kind']}  {Path(row['path']).name if row['path'] else ''}")
             try:
@@ -620,6 +635,7 @@ def render(cfg, month=None):
                     temp.replace(target)
                     marker.write_text(VERSION, encoding="ascii")
                 segments.append(target)
+                progress(f'Rendered {len(segments)} of {len(rows)} days — {row["day"]}')
             except Exception as error:
                 raise RuntimeError(f"{row['day']}: {error}\nChange this day's selection and render again; finished segments are cached.") from error
         month_key = hashlib.sha256("".join(p.name for p in segments).encode()).hexdigest()
@@ -629,14 +645,17 @@ def render(cfg, month=None):
         signature = destination.with_suffix(".signature")
         if destination.exists() and signature.exists() and signature.read_text() == month_key:
             emit(f"Unchanged: {destination}")
+            progress('Export complete — existing video is up to date.')
             continue
         # Concat paths are controlled hexadecimal cache names, never user-supplied filter text.
         concat_file = cache / "concat.txt"
         concat_file.write_text("".join(f"file '{p.name}'\nduration 1.0\n" for p in segments), encoding="ascii")
         partial = target_dir / (current + ".partial.mp4")
+        progress('Assembling the monthly video…')
         run([tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "1",
              "-i", concat_file, "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
              "-ar", "48000", "-ac", "2", "-t", str(len(rows)), "-movflags", "+faststart", partial], timeout=600)
+        progress('Verifying the finished video…')
         check_video(partial, len(rows)*cfg["fps"])
         if destination.exists():
             prior = destination.with_name(current + ".previous-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".mp4")
@@ -645,6 +664,7 @@ def render(cfg, month=None):
         signature.write_text(month_key, encoding="ascii")
         write_csv(target_dir / f"{current}-selections.csv", rows)
         emit(f"READY: {destination}  ({len(rows)} seconds, {len(rows)*cfg['fps']} frames)")
+        progress('Export complete')
 
 
 def main():

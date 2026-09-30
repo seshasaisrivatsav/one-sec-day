@@ -192,14 +192,14 @@ def frame_png(record, start=0):
     import io
     if record['kind']=='video':
         return reel.run([reel.tool('ffmpeg'),'-v','error','-ss',str(start),'-i',record['path'],
-                         '-frames:v','1','-vf','scale=960:540:force_original_aspect_ratio=decrease',
+                         '-frames:v','1','-vf',reel.rotation_filter(record)+'scale=960:540:force_original_aspect_ratio=decrease',
                          '-threads','1','-f','image2pipe','-vcodec','png','pipe:1'],timeout=30)
     if record['day']:
         row=reel.row_from(record) if record['kind']!='missing' else record
         cfg=dict(width=960,height=540,fps=30,photo_zoom=.04)
         image=next(reel.photo_frames(row,cfg))
     else:
-        image=reel.open_photo(record['path']); image.thumbnail((960,540))
+        image=reel.open_photo(record['path']).rotate(-reel.rotation_degrees(record),expand=True); image.thumbnail((960,540))
     stream=io.BytesIO(); image.save(stream,format='PNG');return stream.getvalue()
 
 
@@ -208,12 +208,12 @@ def config(project, month, out, size):
                 priority='video-first',width=size[0],height=size[1],fps=30,audio=True,photo_zoom=.04,crf=18)
 
 
-def render_month(project, month, out, size):
+def render_month(project, month, out, size, progress=lambda message: None):
     out = Path(out); out.mkdir(parents=True,exist_ok=True)
     cfg = config(project,month,out,size)
     reel.write_json(out/'catalog.json',dict(config=cfg,records=project['records']))
     reel.write_csv(out/'selection.csv',rows(project,month))
-    reel.render(cfg,month)
+    reel.render(cfg,month,progress=progress)
     return str(out/month[:4]/f'{month}.mp4')
 
 
@@ -239,13 +239,14 @@ def preview(record, start, project, cache_dir):
 
 def thumbnail(record, cache_dir):
     folder = Path(cache_dir)/'thumbnails'; folder.mkdir(parents=True,exist_ok=True)
-    target = folder/(media_key(record)+'.jpg')
+    target = folder/(media_key(record)+f'-r{reel.rotation_degrees(record)}.jpg')
     if not target.exists():
         if record['kind']=='photo':
             with reel.open_photo(record['path']) as photo:
+                photo=photo.rotate(-reel.rotation_degrees(record),expand=True)
                 photo.thumbnail((192,108)); photo.convert('RGB').save(target)
         else:
             reel.run([reel.tool('ffmpeg'),'-v','error','-ss',str(reel.default_start(record)),
-                      '-i',record['path'],'-frames:v','1','-vf','scale=192:108:force_original_aspect_ratio=decrease',
+                      '-i',record['path'],'-frames:v','1','-vf',reel.rotation_filter(record)+'scale=192:108:force_original_aspect_ratio=decrease',
                       '-threads','1','-y',str(target)],timeout=60)
     return str(target)

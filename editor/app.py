@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 from datetime import datetime
 import os
+import re
 from pathlib import Path
 import sys
 import traceback
@@ -66,8 +67,17 @@ class ImportProgress(QDialog):
         layout=QVBoxLayout(self)
         self.detail=QLabel('Preparing…'); self.detail.setWordWrap(True)
         self.detail.setTextFormat(Qt.TextFormat.PlainText); layout.addWidget(self.detail)
-        bar=QProgressBar(); bar.setRange(0,0); layout.addWidget(bar)
+        self.bar=QProgressBar(); self.bar.setRange(0,0); layout.addWidget(self.bar)
         layout.addWidget(QLabel('This window closes when processing finishes.'))
+
+    def update_progress(self,message):
+        self.detail.setText(message)
+        matched=re.search(r'Rendered (\d+) of (\d+) days',message)
+        if matched:
+            completed,total=map(int,matched.groups())
+            self.bar.setRange(0,total+1);self.bar.setValue(completed)
+        elif message.startswith('Export complete'):
+            self.bar.setRange(0,100);self.bar.setValue(100)
 
     def reject(self):
         pass  # Escape must not imply that background work was cancelled.
@@ -264,6 +274,12 @@ class Editor(QMainWindow):
         self.player.playbackStateChanged.connect(self.update_play_icon)
         self.update_play_icon()
         self.preview_button=self.button('Play 1 second',self.play_excerpt,controls)
+        rotation_controls=QHBoxLayout();right.addLayout(rotation_controls)
+        self.button('Rotate left 90°',lambda:self.rotate_current(-90),rotation_controls)
+        self.button('Rotate right 90°',lambda:self.rotate_current(90),rotation_controls)
+        self.button('Rotate 180°',lambda:self.rotate_current(180),rotation_controls)
+        self.button('Reset rotation',lambda:self.rotate_current(0,reset=True),rotation_controls)
+        self.rotation_label=QLabel('0°');rotation_controls.addWidget(self.rotation_label)
         self.use_button=self.button('Use for this day',self.use_current,right)
         self.assign_button=self.button('Assign date to undated media',self.assign_date,right)
         bottom=QWidget(); bottom_layout=QVBoxLayout(bottom); self.split.addWidget(bottom)
@@ -310,7 +326,7 @@ class Editor(QMainWindow):
         worker.progress.connect(self.statusBar().showMessage)
         dialog=ImportProgress(progress_title,self) if progress_title else None
         if dialog:
-            worker.progress.connect(dialog.detail.setText)
+            worker.progress.connect(dialog.update_progress)
             dialog.show()
         def complete(value):
             if dialog: dialog.accept(); dialog.deleteLater()
@@ -361,8 +377,10 @@ class Editor(QMainWindow):
         snapshot=copy.deepcopy(self.project)
         def import_and_select(progress):
             manual={r['path']:r for r in snapshot['records'] if r.get('date_source')=='manual'}
+            rotations={r['path']:r.get('rotation',0) for r in snapshot['records']}
             snapshot['sources']=sources; snapshot['records'],snapshot['issues']=core.scan(sources,self.cache,progress)
             for record in snapshot['records']:
+                record['rotation']=rotations.get(record['path'],0)
                 if record['path'] in manual:
                     prior=manual[record['path']]
                     record.update({key:prior[key] for key in ['day','capture_local','date_source']})
@@ -464,6 +482,7 @@ class Editor(QMainWindow):
         if self.busy:return
         self.timeline_context=False
         self.seek_timer.stop(); self.pending_play=False; self.player.stop(); self.loaded_playback=False; self.current=record
+        self.rotation_label.setText(f'{core.reel.rotation_degrees(record)}°')
         self.start=core.reel.default_start(record) if start is None else float(start)
         duration=record.get('duration',0)
         self.seconds.blockSignals(True); self.seconds.setRange(0,max(0,duration-1)); self.seconds.setValue(self.start); self.seconds.blockSignals(False)
@@ -564,6 +583,20 @@ class Editor(QMainWindow):
         try:core.select(self.project,self.current,self.start); self.persist(); self.refresh()
         except Exception as error:self.error(error)
 
+    def rotate_current(self,delta,reset=False):
+        if self.busy or not self.current or self.current['kind']=='missing':return
+        self.seek_timer.stop();self.pending_play=False;self.player.stop();self.loaded_playback=False
+        angle=0 if reset else (core.reel.rotation_degrees(self.current)+delta)%360
+        self.current['rotation']=angle
+        for record in self.project['records']:
+            if record['path']==self.current['path']:record['rotation']=angle
+        for day,row in self.project['selections'].items():
+            if row['path']==self.current['path']:
+                row['rotation']=angle
+                if day not in self.project['locked']:self.project['locked'].append(day)
+        self.rotation_label.setText(f'{angle}°');self.persist();self.refresh()
+        self.request_frame(self.current,self.start)
+
     def remove_clip(self):
         if self.busy:return
         item=self.timeline.currentItem()
@@ -639,7 +672,8 @@ class Editor(QMainWindow):
         self.timeline_context=False
         index=max(0,self.timeline.currentRow()); project=copy.deepcopy(self.project); month=project['month']
         out=self.cache/'timeline'/str(abs(hash(str(self.project_path))))/month
-        self.run_job(lambda progress:core.render_month(project,month,out,(960,540)),lambda path:self.play_file(path,index*1000))
+        self.run_job(lambda progress:core.render_month(project,month,out,(960,540),progress),lambda path:self.play_file(path,index*1000),
+                     progress_title='Preparing timeline preview')
 
     def export(self):
         if not self.project['month'] or self.busy:return
@@ -647,7 +681,8 @@ class Editor(QMainWindow):
         if not folder:return
         project=copy.deepcopy(self.project); month=project['month']; size=core.RESOLUTIONS[self.resolution.currentText()]
         out=Path(folder)/self.resolution.currentText().split()[0]
-        self.run_job(lambda progress:core.render_month(project,month,out,size),lambda path:QMessageBox.information(self,'Export complete',path))
+        self.run_job(lambda progress:core.render_month(project,month,out,size,progress),lambda path:QMessageBox.information(self,'Export complete',path),
+                     progress_title='Exporting '+month)
 
     def show_issues(self):
         dialog=QDialog(self); dialog.setWindowTitle('Import and scoring issues'); dialog.resize(800,450)
