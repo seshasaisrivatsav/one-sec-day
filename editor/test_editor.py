@@ -46,6 +46,26 @@ class EditorTests(unittest.TestCase):
             path=Path(temp)/'project.json';core.save(path,project)
             self.assertEqual(core.load(path),project)
 
+    def test_remove_replace_preserves_calendar_and_locks(self):
+        project=core.fresh();rec=self.record('clip.mp4')
+        core.select(project,rec,1)
+        core.remove_day(project,'2020-02-01')
+        self.assertEqual(project['selections']['2020-02-01']['kind'],'missing')
+        self.assertIn('2020-02-01',project['locked'])
+        self.assertEqual(len(core.rows(project,'2020-02')),29)
+        with self.assertRaises(ValueError):core.select_for_day(project,rec,'2020-02-02')
+        core.select_for_day(project,rec,'2020-02-01',2)
+        self.assertEqual(project['selections']['2020-02-01']['start_seconds'],2)
+
+    def test_external_file_import_does_not_scan_siblings(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as temp:
+            folder=Path(temp)/'source';folder.mkdir()
+            for name in ['chosen.jpg','other.jpg']:Image.new('RGB',(10,10)).save(folder/name)
+            source=dict(path=str(folder),files=[str(folder/'chosen.jpg')],type='mobile',timezone='America/Chicago',video_clock='utc')
+            records,issues=core.scan([source],Path(temp)/'cache')
+            self.assertEqual([Path(r['path']).name for r in records],['chosen.jpg'])
+
     def test_failed_preferred_video_falls_back(self):
         with tempfile.TemporaryDirectory() as temp:
             path=Path(temp)/'camera.mp4';path.touch()

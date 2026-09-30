@@ -7,15 +7,14 @@ from pathlib import Path
 import sys
 import traceback
 
-from PySide6.QtCore import Qt, QThread, Signal, QUrl, QSize, QTimer, QRectF
-from PySide6.QtGui import QColor, QPainter, QPen, QIcon, QPixmap, QFont, QFontDatabase
+from PySide6.QtCore import Qt, QThread, Signal, QUrl, QSize, QTimer, QRectF, QMimeData, QPointF
+from PySide6.QtGui import QColor, QPainter, QPen, QIcon, QPixmap, QFont, QFontDatabase, QImage, QDrag, QPolygonF
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QComboBox, QSplitter, QScrollArea, QListWidget, QListWidgetItem,
     QListView, QAbstractItemView, QFileDialog, QDialog, QDialogButtonBox, QTableWidget,
     QTableWidgetItem, QHeaderView, QLineEdit, QMessageBox, QDoubleSpinBox, QInputDialog,
-    QPlainTextEdit, QStackedWidget)
-from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
-from PySide6.QtMultimediaWidgets import QVideoWidget
+    QPlainTextEdit, QStackedWidget, QProgressBar, QMenu)
+from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
 
 if __package__:
     from . import core
@@ -23,6 +22,23 @@ else:
     import core
 
 ROOT = Path(__file__).resolve().parents[1]
+MEDIA_MIME='application/x-one-second-day-media'
+
+
+class FrameView(QWidget):
+    """Keep the last valid image when playback pauses or its sink clears."""
+    def __init__(self):
+        super().__init__(); self.image=QImage(); self.setMinimumSize(280,180)
+
+    def set_image(self,image):
+        if not image.isNull(): self.image=image.copy(); self.update()
+
+    def paintEvent(self,event):
+        painter=QPainter(self); painter.fillRect(self.rect(),QColor('#101620'))
+        if not self.image.isNull():
+            size=self.image.size().scaled(self.size(),Qt.AspectRatioMode.KeepAspectRatio)
+            target=QRectF((self.width()-size.width())/2,(self.height()-size.height())/2,size.width(),size.height())
+            painter.drawImage(target,self.image)
 
 
 class Worker(QThread):
@@ -38,6 +54,26 @@ class Worker(QThread):
             self.done.emit(self.function(self.progress.emit))
         except Exception:
             self.failed.emit(traceback.format_exc())
+
+
+class ImportProgress(QDialog):
+    def __init__(self, title, parent):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setWindowModality(Qt.WindowModality.WindowModal)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.CustomizeWindowHint | Qt.WindowType.WindowTitleHint)
+        self.setMinimumWidth(560)
+        layout=QVBoxLayout(self)
+        self.detail=QLabel('Preparing…'); self.detail.setWordWrap(True)
+        self.detail.setTextFormat(Qt.TextFormat.PlainText); layout.addWidget(self.detail)
+        bar=QProgressBar(); bar.setRange(0,0); layout.addWidget(bar)
+        layout.addWidget(QLabel('This window closes when processing finishes.'))
+
+    def reject(self):
+        pass  # Escape must not imply that background work was cancelled.
+
+    def closeEvent(self,event):
+        event.ignore()
 
 
 class WindowPicker(QWidget):
@@ -73,14 +109,52 @@ class WindowPicker(QWidget):
 
 
 class Strip(QListWidget):
-    def __init__(self):
+    dropped = Signal(str,str)
+    remove_requested = Signal()
+
+    def __init__(self,timeline=False):
         super().__init__()
+        self.is_timeline=timeline
         self.setViewMode(QListView.ViewMode.IconMode); self.setFlow(QListView.Flow.LeftToRight)
         self.setWrapping(False); self.setResizeMode(QListView.ResizeMode.Adjust)
         self.setMovement(QListView.Movement.Static); self.setIconSize(QSize(128,72))
         self.setGridSize(QSize(154,110)); self.setFixedHeight(132)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setDragEnabled(not timeline)
+        self.setAcceptDrops(timeline); self.setDropIndicatorShown(timeline)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DropOnly if timeline else QAbstractItemView.DragDropMode.DragOnly)
+        self.viewport().setAcceptDrops(timeline)
+
+    def startDrag(self,actions):
+        item=self.currentItem()
+        if not item:return
+        record=item.data(Qt.ItemDataRole.UserRole)
+        mime=QMimeData(); mime.setData(MEDIA_MIME,record['path'].encode('utf-8'))
+        drag=QDrag(self);drag.setMimeData(mime);drag.setPixmap(item.icon().pixmap(128,72));drag.exec(Qt.DropAction.CopyAction)
+
+    def acceptable(self,event):
+        mime=event.mimeData()
+        return self.is_timeline and (mime.hasFormat(MEDIA_MIME) or (mime.hasUrls() and len(mime.urls())==1 and mime.urls()[0].isLocalFile()))
+
+    def dragEnterEvent(self,event):
+        if self.acceptable(event): event.acceptProposedAction()
+        else:event.ignore()
+
+    def dragMoveEvent(self,event):
+        if self.acceptable(event) and self.itemAt(event.position().toPoint()): event.acceptProposedAction()
+        else:event.ignore()
+
+    def dropEvent(self,event):
+        item=self.itemAt(event.position().toPoint())
+        if not item or not self.acceptable(event):event.ignore();return
+        mime=event.mimeData()
+        path=bytes(mime.data(MEDIA_MIME)).decode('utf-8') if mime.hasFormat(MEDIA_MIME) else mime.urls()[0].toLocalFile()
+        self.setCurrentItem(item); self.dropped.emit(path,item.data(Qt.ItemDataRole.UserRole)['day']);event.acceptProposedAction()
+
+    def keyPressEvent(self,event):
+        if self.is_timeline and event.key()==Qt.Key.Key_Delete:self.remove_requested.emit()
+        else:super().keyPressEvent(event)
 
     def wheelEvent(self,event):
         delta=event.pixelDelta().x() or event.pixelDelta().y() or event.angleDelta().y()
@@ -106,6 +180,8 @@ class FoldersDialog(QDialog):
     def add(self,source):
         index=self.table.rowCount(); self.table.insertRow(index)
         self.table.setItem(index,0,QTableWidgetItem(source['path']))
+        self.table.item(index,0).setData(Qt.ItemDataRole.UserRole,copy.deepcopy(source))
+        if source.get('files'):self.table.item(index,0).setToolTip('Only the individually added files in this folder are imported.')
         kind=QComboBox(); kind.addItems(['mobile','camera']); kind.setCurrentText(source['type'])
         self.table.setCellWidget(index,1,kind)
         self.table.setItem(index,2,QTableWidgetItem(source.get('timezone','America/Chicago')))
@@ -135,8 +211,11 @@ class FoldersDialog(QDialog):
             path=self.table.item(i,0).text().strip(); zone=self.table.item(i,2).text().strip()
             if not Path(path).is_dir(): raise ValueError('Folder unavailable: '+path)
             ZoneInfo(zone)
-            result.append(dict(path=str(Path(path).resolve()),type=self.table.cellWidget(i,1).currentText(),
-                               timezone=zone,video_clock=self.table.cellWidget(i,3).currentText()))
+            source=dict(path=str(Path(path).resolve()),type=self.table.cellWidget(i,1).currentText(),
+                        timezone=zone,video_clock=self.table.cellWidget(i,3).currentText())
+            prior=self.table.item(i,0).data(Qt.ItemDataRole.UserRole) or {}
+            if prior.get('files') and Path(prior['path'])==Path(source['path']):source['files']=prior['files']
+            result.append(source)
         return result
 
 
@@ -145,6 +224,7 @@ class Editor(QMainWindow):
         super().__init__(); self.setWindowTitle('One Second Day • Editor'); self.resize(1440,940)
         self.project=core.fresh(); self.project_path=None; self.current=None; self.start=0
         self.timeline_context=False
+        self.frame_worker=None; self.frame_request=None; self.frame_revision=0; self.loaded_playback=False
         self.worker=None; self.thumbnail_worker=None; self.thumb_items={}; self.busy=False
         self.cache=ROOT/'runtime'/'editor-cache'; self.cache.mkdir(parents=True,exist_ok=True)
         self.root=QWidget(); self.setCentralWidget(self.root); layout=QVBoxLayout(self.root)
@@ -166,10 +246,12 @@ class Editor(QMainWindow):
         top.addWidget(library)
         preview=QWidget(); right=QVBoxLayout(preview); top.addWidget(preview)
         self.preview_title=QLabel('PREVIEW  •  Select media or a timeline day'); right.addWidget(self.preview_title)
-        self.video=QVideoWidget(); self.video.setMinimumSize(280,180)
+        self.video=FrameView()
         self.still=QLabel(); self.still.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.viewer=QStackedWidget(); self.viewer.addWidget(self.video); self.viewer.addWidget(self.still); right.addWidget(self.viewer,1)
-        self.player=QMediaPlayer(self); self.audio=QAudioOutput(self); self.player.setAudioOutput(self.audio); self.player.setVideoOutput(self.video)
+        self.player=QMediaPlayer(self); self.audio=QAudioOutput(self); self.player.setAudioOutput(self.audio)
+        self.video_sink=QVideoSink(self); self.player.setVideoSink(self.video_sink)
+        self.video_sink.videoFrameChanged.connect(self.receive_frame)
         self.player.errorOccurred.connect(lambda *_: self.statusBar().showMessage('Playback: '+self.player.errorString()))
         self.player.mediaStatusChanged.connect(self.media_ready)
         self.pending_position=0; self.pending_play=False
@@ -177,7 +259,10 @@ class Editor(QMainWindow):
         self.picker=WindowPicker(); self.picker.changed.connect(self.change_start); right.addWidget(self.picker)
         controls=QHBoxLayout(); right.addLayout(controls)
         controls.addWidget(QLabel('Start:')); self.seconds=QDoubleSpinBox(); self.seconds.setDecimals(3); self.seconds.setSingleStep(1/30); self.seconds.setSuffix(' s'); self.seconds.valueChanged.connect(self.change_start); controls.addWidget(self.seconds)
-        self.button('Play / Pause',self.play_pause,controls)
+        self.play_button=self.button('',self.play_pause,controls)
+        self.play_button.setFixedWidth(46); self.play_button.setIconSize(QSize(22,22))
+        self.player.playbackStateChanged.connect(self.update_play_icon)
+        self.update_play_icon()
         self.preview_button=self.button('Play 1 second',self.play_excerpt,controls)
         self.use_button=self.button('Use for this day',self.use_current,right)
         self.assign_button=self.button('Assign date to undated media',self.assign_date,right)
@@ -185,11 +270,16 @@ class Editor(QMainWindow):
         tools=QHBoxLayout(); bottom_layout.addLayout(tools)
         self.timeline_title=QLabel('MONTH TIMELINE'); tools.addWidget(self.timeline_title); tools.addStretch()
         self.button('Unlock selected day',self.unlock,tools)
+        self.button('Remove clip',self.remove_clip,tools)
+        self.button('Replace from file…',self.replace_file,tools)
         self.timeline_button=self.button('Play timeline from selected day',self.play_timeline,tools)
         self.resolution=QComboBox(); self.resolution.addItems(core.RESOLUTIONS); tools.addWidget(self.resolution)
         self.export_button=self.button('Export month…',self.export,tools)
-        self.timeline=Strip(); self.timeline.setMinimumHeight(132); bottom_layout.addWidget(self.timeline,1)
+        self.timeline=Strip(timeline=True); self.timeline.setMinimumHeight(132); bottom_layout.addWidget(self.timeline,1)
         self.timeline.itemClicked.connect(self.timeline_clicked)
+        self.timeline.dropped.connect(self.drop_media);self.timeline.remove_requested.connect(self.remove_clip)
+        self.timeline.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.timeline.customContextMenuRequested.connect(self.timeline_menu)
         self.button('Import / scoring issues',self.show_issues,bottom_layout)
         top.setSizes([770,590]); self.split.setSizes([650,260])
         top.setChildrenCollapsible(False); self.split.setChildrenCollapsible(False)
@@ -211,17 +301,30 @@ class Editor(QMainWindow):
     def error(self,text):
         QMessageBox.warning(self,'One Second Day',str(text))
 
-    def run_job(self,function,done):
+    def run_job(self,function,done,progress_title=None):
         if self.busy: return
         self.busy=True
+        self.picker.setEnabled(False);self.seconds.setEnabled(False)
         for widget in [self.import_button,self.open_button,self.auto_button,self.preview_button,self.timeline_button,self.export_button,self.use_button,self.assign_button,self.priority,self.month]: widget.setEnabled(False)
         worker=Worker(function,self); self.worker=worker
         worker.progress.connect(self.statusBar().showMessage)
-        worker.done.connect(done); worker.failed.connect(self.error)
+        dialog=ImportProgress(progress_title,self) if progress_title else None
+        if dialog:
+            worker.progress.connect(dialog.detail.setText)
+            dialog.show()
+        def complete(value):
+            if dialog: dialog.accept(); dialog.deleteLater()
+            done(value)
+        def failed(message):
+            if dialog: dialog.accept(); dialog.deleteLater()
+            self.error(message)
+        worker.done.connect(complete); worker.failed.connect(failed)
         worker.finished.connect(self.job_finished); worker.start()
 
     def job_finished(self):
         self.busy=False
+        can_trim=bool(self.current and self.current['kind']=='video')
+        self.picker.setEnabled(can_trim);self.seconds.setEnabled(can_trim)
         for widget in [self.import_button,self.open_button,self.auto_button,self.preview_button,self.timeline_button,self.export_button,self.use_button,self.assign_button,self.priority,self.month]: widget.setEnabled(True)
         self.statusBar().showMessage('Ready'); self.worker=None
 
@@ -255,19 +358,26 @@ class Editor(QMainWindow):
         if not self.project_path:
             self.save_as()
             if not self.project_path: return
-        def complete(value):
-            manual={r['path']:r for r in self.project['records'] if r.get('date_source')=='manual'}
-            self.project['sources']=sources; self.project['records'],self.project['issues']=value
-            for record in self.project['records']:
+        snapshot=copy.deepcopy(self.project)
+        def import_and_select(progress):
+            manual={r['path']:r for r in snapshot['records'] if r.get('date_source')=='manual'}
+            snapshot['sources']=sources; snapshot['records'],snapshot['issues']=core.scan(sources,self.cache,progress)
+            for record in snapshot['records']:
                 if record['path'] in manual:
                     prior=manual[record['path']]
                     record.update({key:prior[key] for key in ['day','capture_local','date_source']})
-            allowed={r['path'] for r in self.project['records']}
-            self.project['selections']={d:r for d,r in self.project['selections'].items() if r['kind']=='missing' or r['path'] in allowed}
-            self.project['locked']=[d for d in self.project['locked'] if d in self.project['selections']]
-            self.refresh_months(); self.persist()
-            QTimer.singleShot(100,self.auto_select)
-        self.run_job(lambda progress:core.scan(sources,self.cache,progress),complete)
+            allowed={r['path'] for r in snapshot['records']}
+            snapshot['selections']={d:r for d,r in snapshot['selections'].items() if r['kind']=='missing' or r['path'] in allowed}
+            snapshot['locked']=[d for d in snapshot['locked'] if d in snapshot['selections']]
+            available=core.months(snapshot)
+            if not snapshot['month'] and available: snapshot['month']=available[0]
+            if snapshot['month']:
+                progress('Selecting the best one-second clips for '+snapshot['month']+'…')
+                return core.automatic(snapshot,snapshot['month'],self.cache,progress)
+            return snapshot
+        def complete(project):
+            self.project=project; self.refresh_months(); self.persist()
+        self.run_job(import_and_select,complete,progress_title='Importing media and selecting clips')
 
     def refresh_months(self):
         available=core.months(self.project)
@@ -298,9 +408,11 @@ class Editor(QMainWindow):
         if not month or self.busy:return
         snapshot=copy.deepcopy(self.project)
         def complete(project): self.project=project; self.persist(); self.refresh()
-        self.run_job(lambda progress:core.automatic(snapshot,month,self.cache,progress),complete)
+        self.run_job(lambda progress:core.automatic(snapshot,month,self.cache,progress),complete,
+                     progress_title='Selecting clips for '+month)
 
     def refresh(self):
+        selected_day=self.timeline.currentItem().data(Qt.ItemDataRole.UserRole)['day'] if self.timeline.currentItem() else None
         self.thumb_items={}; content=QWidget(); layout=QVBoxLayout(content)
         month=self.project['month']; days=core.reel.month_days(month) if month else []
         for day in days+['']:
@@ -314,8 +426,12 @@ class Editor(QMainWindow):
                 for rec in media:
                     chosen=self.project['selections'].get(day,{}).get('path')==rec['path']
                     stamp=rec['capture_local'][11:19] or Path(rec['path']).name
-                    item=QListWidgetItem(('Selected · ' if chosen else '')+stamp+'\n'+rec['source']+' · '+kind)
-                    item.setData(Qt.ItemDataRole.UserRole,rec); item.setToolTip(rec['path']+'\n'+rec.get('warnings',''))
+                    duration=''
+                    if kind=='video':
+                        seconds=float(rec.get('duration',0));minutes=int(seconds//60)
+                        duration=f' · {minutes}:{seconds%60:04.1f}'
+                    item=QListWidgetItem(('Selected · ' if chosen else '')+stamp+'\n'+rec['source']+' · '+kind+duration)
+                    item.setData(Qt.ItemDataRole.UserRole,rec); item.setToolTip(rec['path']+'\n'+(f'Duration: {rec.get("duration",0):.3f} seconds\n' if kind=='video' else '')+rec.get('warnings',''))
                     if chosen:item.setBackground(QColor('#174e48'))
                     strip.addItem(item); self.thumb_items.setdefault(rec['path'],[]).append(item)
                 strip.itemClicked.connect(lambda item:self.show_record(item.data(Qt.ItemDataRole.UserRole)))
@@ -324,6 +440,8 @@ class Editor(QMainWindow):
         for index,row in enumerate(core.rows(self.project,month) if month else []):
             label=f'{index:02d}s  ·  {row["day"][-2:]}\n'+row['kind']+(' · manual' if row['day'] in self.project['locked'] else '')
             item=QListWidgetItem(label); item.setData(Qt.ItemDataRole.UserRole,row); self.timeline.addItem(item)
+            item.setToolTip(row['day']+'\nDrop media here to replace this day. Delete removes the clip and keeps a placeholder.')
+            if row['day']==selected_day:self.timeline.setCurrentItem(item)
             if row['path']:self.thumb_items.setdefault(row['path'],[]).append(item)
         self.timeline_title.setText(f'{month or "MONTH"} TIMELINE  •  {len(days)} seconds')
         self.load_thumbnails()
@@ -345,7 +463,7 @@ class Editor(QMainWindow):
     def show_record(self,record,start=None):
         if self.busy:return
         self.timeline_context=False
-        self.player.stop(); self.current=record
+        self.seek_timer.stop(); self.pending_play=False; self.player.stop(); self.loaded_playback=False; self.current=record
         self.start=core.reel.default_start(record) if start is None else float(start)
         duration=record.get('duration',0)
         self.seconds.blockSignals(True); self.seconds.setRange(0,max(0,duration-1)); self.seconds.setValue(self.start); self.seconds.blockSignals(False)
@@ -353,17 +471,7 @@ class Editor(QMainWindow):
         self.picker.setEnabled(record['kind']=='video'); self.seconds.setEnabled(record['kind']=='video')
         self.caption.setText(record.get('capture_local') or record['day'] or 'Undated media — assign a date to use it')
         self.preview_title.setText('PREVIEW  •  '+(Path(record['path']).name if record.get('path') else 'Missing-day card'))
-        if record['kind']=='video': self.play_file(record['path'],int(self.start*1000),False)
-        elif record['day']: self.play_excerpt()
-        else:
-            # Undated photos can still be inspected without inventing a capture date.
-            try:
-                from PIL.ImageQt import ImageQt
-                with core.reel.open_photo(record['path']) as photo:
-                    photo.thumbnail((960,540)); pixmap=QPixmap.fromImage(ImageQt(photo))
-                self.still.setPixmap(pixmap.scaled(self.viewer.size(),Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
-                self.viewer.setCurrentWidget(self.still)
-            except Exception as error:self.error(error)
+        self.request_frame(record,self.start)
 
     def timeline_clicked(self,item):
         if self.busy:return
@@ -373,14 +481,55 @@ class Editor(QMainWindow):
         self.timeline_context=True
 
     def change_start(self,value):
+        self.pending_play=False;self.player.pause(); self.loaded_playback=False; self.timeline_context=False
         self.start=float(value); self.picker.configure(self.picker.duration,value)
         self.seconds.blockSignals(True); self.seconds.setValue(value); self.seconds.blockSignals(False)
-        self.seek_timer.start(150)
+        if not self.seek_timer.isActive():self.seek_timer.start(60)
 
     def seek_source(self):
-        if self.current and self.current['kind']=='video':self.play_file(self.current['path'],int(self.start*1000),False)
+        if self.current and self.current['kind']=='video':self.request_frame(self.current,self.start)
+
+    def request_frame(self,record,start):
+        self.frame_revision+=1
+        self.frame_request=(self.frame_revision,copy.deepcopy(record),start)
+        self.viewer.setCurrentWidget(self.video)
+        self.caption.setText((record.get('capture_local') or record['day'] or 'Undated media')+'  •  Loading frame…')
+        self.start_frame_worker()
+
+    def start_frame_worker(self):
+        if not self.frame_request or (self.frame_worker and self.frame_worker.isRunning()):return
+        revision,record,start=self.frame_request;self.frame_request=None
+        worker=Worker(lambda _:core.frame_png(record,start),self);self.frame_worker=worker
+        def ready(data):
+            if revision!=self.frame_revision:return
+            image=QImage.fromData(data)
+            if image.isNull():self.statusBar().showMessage('Could not decode this frame.');return
+            self.video.set_image(image)
+            self.caption.setText(record.get('capture_local') or record['day'] or 'Undated media — assign a date to use it')
+        def failed(message):
+            if revision==self.frame_revision:self.statusBar().showMessage('Preview failed: '+message.splitlines()[-1])
+        worker.done.connect(ready);worker.failed.connect(failed)
+        def finished():
+            self.frame_worker=None;worker.deleteLater();self.start_frame_worker()
+        worker.finished.connect(finished);worker.start()
+
+    def receive_frame(self,frame):
+        if frame.isValid() and self.player.playbackState()==QMediaPlayer.PlaybackState.PlayingState:
+            self.video.set_image(frame.toImage())
+
+    def update_play_icon(self,*_):
+        playing=self.player.playbackState()==QMediaPlayer.PlaybackState.PlayingState
+        pixmap=QPixmap(22,22);pixmap.fill(Qt.GlobalColor.transparent)
+        painter=QPainter(pixmap);painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen);painter.setBrush(QColor('#d7edff'))
+        if playing:painter.drawRect(5,3,4,16);painter.drawRect(13,3,4,16)
+        else:painter.drawPolygon(QPolygonF([QPointF(6,3),QPointF(19,11),QPointF(6,19)]))
+        painter.end();self.play_button.setIcon(QIcon(pixmap))
+        self.play_button.setToolTip('Pause' if playing else 'Play')
+        self.play_button.setAccessibleName('Pause' if playing else 'Play')
 
     def play_file(self,path,position=0,play=True):
+        self.frame_revision+=1;self.frame_request=None;self.seek_timer.stop();self.loaded_playback=True
         self.viewer.setCurrentWidget(self.video)
         self.pending_position=position; self.pending_play=play
         url=QUrl.fromLocalFile(str(Path(path).resolve()))
@@ -396,10 +545,12 @@ class Editor(QMainWindow):
             if self.pending_play:self.player.play()
 
     def play_pause(self):
+        if self.busy:return
         if self.timeline_context:
             self.play_timeline();return
         if self.player.playbackState()==QMediaPlayer.PlaybackState.PlayingState:self.player.pause()
-        else:self.player.play()
+        elif self.loaded_playback:self.player.play()
+        elif self.current:self.play_excerpt()
 
     def play_excerpt(self):
         if not self.current or self.busy:return
@@ -412,6 +563,59 @@ class Editor(QMainWindow):
         if not self.current or self.busy:return
         try:core.select(self.project,self.current,self.start); self.persist(); self.refresh()
         except Exception as error:self.error(error)
+
+    def remove_clip(self):
+        if self.busy:return
+        item=self.timeline.currentItem()
+        if not item:self.statusBar().showMessage('Select a timeline day first.');return
+        day=item.data(Qt.ItemDataRole.UserRole)['day'];core.remove_day(self.project,day)
+        self.persist();self.refresh();self.show_record(self.project['selections'][day])
+
+    def replace_file(self):
+        if self.busy:return
+        item=self.timeline.currentItem()
+        if not item:self.statusBar().showMessage('Select the timeline day you want to replace.');return
+        path,_=QFileDialog.getOpenFileName(self,'Choose a photo or video','','Media ('+' '.join('*'+s for s in sorted(core.reel.PHOTO|core.reel.VIDEO))+')')
+        if path:self.drop_media(path,item.data(Qt.ItemDataRole.UserRole)['day'])
+
+    def timeline_menu(self,position):
+        item=self.timeline.itemAt(position)
+        if not item or self.busy:return
+        self.timeline.setCurrentItem(item)
+        menu=QMenu(self);menu.addAction('Remove clip (keep day)',self.remove_clip)
+        menu.addAction('Replace from file…',self.replace_file);menu.addAction('Unlock automatic selection',self.unlock)
+        menu.exec(self.timeline.viewport().mapToGlobal(position))
+
+    def drop_media(self,path,day):
+        if self.busy:return
+        record=next((r for r in self.project['records'] if Path(r['path'])==Path(path)),None)
+        if record:self.replace_record(record,day);return
+        if Path(path).suffix.lower() not in core.reel.PHOTO|core.reel.VIDEO:
+            self.error('Choose a supported video or photo.');return
+        source=dict(path=str(Path(path).resolve().parent),type=self.project['priority'],timezone='America/Chicago',video_clock='utc' if self.project['priority']=='mobile' else 'local',files=[str(Path(path).resolve())])
+        def complete(rec):self.replace_record(rec,day,source)
+        self.run_job(lambda _:core.reel.describe(Path(path).resolve(),source),complete,progress_title='Reading replacement media')
+
+    def replace_record(self,record,day,source=None):
+        try:
+            if not record['day']:
+                answer=QMessageBox.question(self,'Assign date',f'This file has no capture date. Assign {day} and use it for that day?')
+                if answer!=QMessageBox.StandardButton.Yes:return
+                record=copy.deepcopy(record);record.update(day=day,capture_local=day,date_source='manual')
+            start=self.start if self.current and self.current['path']==record['path'] else core.reel.default_start(record)
+            core.select_for_day(self.project,record,day,start)
+            if source:
+                self.project['sources'].append(source);self.project['records'].append(record)
+            else:
+                self.project['records']=[record if r['path']==record['path'] else r for r in self.project['records']]
+            self.persist();self.refresh()
+            # External replacement's callback runs before the job releases its busy flag.
+            QTimer.singleShot(0,lambda:self.show_replacement_when_ready(record,start))
+        except Exception as error:self.error(error)
+
+    def show_replacement_when_ready(self,record,start):
+        if self.busy:QTimer.singleShot(30,lambda:self.show_replacement_when_ready(record,start));return
+        self.show_record(record,start)
 
     def assign_date(self):
         if not self.current or self.current['day'] or self.busy:return
@@ -452,9 +656,9 @@ class Editor(QMainWindow):
         layout.addWidget(text); dialog.exec()
 
     def closeEvent(self,event):
-        if self.busy or (self.thumbnail_worker and self.thumbnail_worker.isRunning()):
+        if self.busy or (self.thumbnail_worker and self.thumbnail_worker.isRunning()) or (self.frame_worker and self.frame_worker.isRunning()):
             self.statusBar().showMessage('Please wait for the current import, thumbnails, preview, or export to finish.');event.ignore();return
-        self.persist(); self.player.stop(); event.accept()
+        self.persist(); self.player.stop(); self.player.setSource(QUrl()); event.accept()
 
 
 def main():

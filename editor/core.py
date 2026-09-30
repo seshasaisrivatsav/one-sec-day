@@ -52,12 +52,19 @@ def scan(sources, cache_dir, progress=lambda text: None):
     cache_file = cache_dir/'metadata.json'
     cache = json.loads(cache_file.read_text(encoding='utf-8')) if cache_file.exists() else {}
     records, issues, seen = [], [], set()
-    for source in sources:
+    examined=0
+    for source_index, source in enumerate(sources,1):
+        progress(f'Folder {source_index}/{len(sources)}: {source["path"]}\n{examined} files processed')
         if not Path(source['path']).is_dir():
             raise ValueError('Source folder unavailable: '+source['path'])
         def walk_error(error):
             raise OSError(f'Cannot read source folder: {error}')
-        for folder, dirs, names in os.walk(source['path'], onerror=walk_error):
+        if 'files' in source:
+            walk=[(source['path'],[],[str(Path(p).relative_to(source['path'])) for p in source['files']])]
+        else:
+            walk=os.walk(source['path'], onerror=walk_error)
+        for folder, dirs, names in walk:
+            progress(f'Reading folder: {folder}\n{examined} files processed')
             dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in {'$RECYCLE.BIN','System Volume Information'})
             for name in sorted(names):
                 path = Path(folder)/name
@@ -70,7 +77,8 @@ def scan(sources, cache_dir, progress=lambda text: None):
                     continue
                 if path.suffix.lower() not in reel.PHOTO | reel.VIDEO:
                     continue
-                progress(f'Reading {len(records)+1}: {name}')
+                progress(f'Folder {source_index}/{len(sources)}: {folder}\n{examined} files processed • Reading: {name}')
+                examined+=1
                 try:
                     key = media_key({'path':str(path)}) + json.dumps(source,sort_keys=True)
                     rec = copy.deepcopy(cache.get(key))
@@ -87,6 +95,7 @@ def scan(sources, cache_dir, progress=lambda text: None):
                 except Exception as error:
                     issues.append(dict(path=str(path),reason=str(error)))
     save(cache_file,cache)
+    progress(f'Import complete: {examined} files processed • {len(records)} imported • {len(issues)} issues')
     return sorted(records,key=lambda r:(r['capture_local'],r['path'])),issues
 
 
@@ -161,6 +170,37 @@ def select(project, record, start=0):
     if record['day'] not in project['locked']:
         project['locked'].append(record['day'])
     return row
+
+
+def remove_day(project, day):
+    """Keep the date slot and lock its placeholder against automatic selection."""
+    project['selections'][day]=reel.blank_row(day)
+    if day not in project['locked']: project['locked'].append(day)
+
+
+def select_for_day(project, record, day, start=0):
+    if record['day'] and record['day']!=day:
+        raise ValueError(f'This media was captured on {record["day"]}. Drop it onto that date to preserve its timestamp.')
+    if not record['day']:
+        record=copy.deepcopy(record)
+        record.update(day=day,capture_local=day,date_source='manual')
+    return select(project,record,start)
+
+
+def frame_png(record, start=0):
+    """Decode a still independently of the playback surface, including paused seeks."""
+    import io
+    if record['kind']=='video':
+        return reel.run([reel.tool('ffmpeg'),'-v','error','-ss',str(start),'-i',record['path'],
+                         '-frames:v','1','-vf','scale=960:540:force_original_aspect_ratio=decrease',
+                         '-threads','1','-f','image2pipe','-vcodec','png','pipe:1'],timeout=30)
+    if record['day']:
+        row=reel.row_from(record) if record['kind']!='missing' else record
+        cfg=dict(width=960,height=540,fps=30,photo_zoom=.04)
+        image=next(reel.photo_frames(row,cfg))
+    else:
+        image=reel.open_photo(record['path']); image.thumbnail((960,540))
+    stream=io.BytesIO(); image.save(stream,format='PNG');return stream.getvalue()
 
 
 def config(project, month, out, size):
