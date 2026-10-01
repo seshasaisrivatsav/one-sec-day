@@ -21,9 +21,8 @@ def detect(path, info):
     return ''
 
 def prefer_non_screen(records):
-    """Preserve source preference; demote suspects only with another same-tier video."""
-    clean_sources = {v['source'] for v in records
-                     if v['kind'] == 'video' and v.get('duration', 0) > 1
-                     and not v.get('screen_recording_reason')}
+    """Prefer a real video over a screen recording, across both source types."""
+    clean_available = any(v['kind'] == 'video' and v.get('duration', 0) > 1
+                          and not v.get('screen_recording_reason') for v in records)
     return [v for v in records if not (v['kind'] == 'video'
-            and v.get('screen_recording_reason') and v['source'] in clean_sources)]
+            and v.get('screen_recording_reason') and clean_available)]

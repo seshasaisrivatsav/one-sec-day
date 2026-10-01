@@ -20,7 +20,7 @@ class ScreenRecording(unittest.TestCase):
         short = dict(clean, duration=1)
         self.assertEqual(prefer_non_screen([suspect, short]), [suspect, short])
         camera = dict(clean, source='camera')
-        self.assertEqual(prefer_non_screen([suspect, camera]), [suspect, camera])
+        self.assertEqual(prefer_non_screen([suspect, camera]), [camera])
 
 if __name__ == '__main__':
     unittest.main()
