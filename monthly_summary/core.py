@@ -1,0 +1,247 @@
+"""Capture-date rename planning and full-length monthly rendering."""
+import argparse
+from datetime import datetime
+import json, math, os, re, subprocess, sys, uuid, hashlib
+from contextlib import contextmanager
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from monthly_summary.paths import runtime_dir
+import daily_reel as reel
+from capture_timezones import apply_profile
+SIZES={'1080p':(1920,1080),'2K':(2560,1440),'4K':(3840,2160)}
+
+def scan(sources,month,recursive=False,progress=lambda *a:None):
+    if month: datetime.strptime(month,'%Y-%m')
+    files=[];seen=set()
+    for source in sources:
+        root=Path(source['path']).resolve()
+        if not root.is_dir(): raise ValueError('Folder unavailable: '+str(root))
+        extensions=reel.PHOTO if source['kind']=='photo' else reel.VIDEO | {'.wmv','.webm','.mpg','.mpeg'}
+        def error(e): raise e
+        for folder,dirs,names in os.walk(root,onerror=error):
+            dirs[:]=sorted(d for d in dirs if not d.startswith('.')) if recursive else []
+            for name in sorted(names):
+                path=Path(folder)/name;key=str(path.resolve()).casefold()
+                if path.suffix.lower() not in extensions or key in seen: continue
+                seen.add(key);files.append((path,source))
+    rows=[];issues=[]
+    for i,(path,source) in enumerate(files):
+        progress(i,len(files),'Reading '+path.name)
+        try:
+            config=apply_profile(dict(type=source['type'],timezone='America/Chicago',video_clock='utc' if source['type']=='mobile' else 'local'))
+            record=reel.describe(path,config);captured=reel.parse_time(record['capture_local'])
+            if not captured: raise ValueError('No trustworthy capture date; filesystem dates are not used.')
+            if month and captured.strftime('%Y-%m')!=month: continue
+            stamp=captured.strftime('%Y-%m-%d_%H-%M-%S');stat=path.stat()
+            name=path.name if re.fullmatch(re.escape(stamp)+r'(?:_\d+)?',path.stem) else stamp+path.suffix.lower()
+            record.update(proposed_name=name,size=stat.st_size,mtime_ns=stat.st_mtime_ns);rows.append(record)
+        except Exception as e: issues.append(dict(path=str(path),reason=str(e)))
+    reserved={str(p).casefold() for p,_ in files}
+    for row in rows:
+        p=Path(row['path']);candidate=p.with_name(row['proposed_name']);base=candidate.stem;counter=1
+        while candidate!=p and (candidate.exists() or str(candidate).casefold() in reserved):
+            candidate=p.with_name(f'{base}_{counter}{p.suffix.lower()}');counter+=1
+        row['proposed_name']=candidate.name;reserved.add(str(candidate).casefold())
+    rows.sort(key=lambda x:(x['kind']!='video',x['proposed_name'],x['source'],x['path']))
+    progress(len(files),len(files),f'Ready: {len(rows)} media; {len(issues)} issues')
+    return rows,issues
+
+def unchanged(row):
+    stat=Path(row['path']).stat()
+    if (stat.st_size,stat.st_mtime_ns)!=(row['size'],row['mtime_ns']): raise ValueError('Source changed; scan again: '+row['path'])
+
+def rename(rows,journal,progress=lambda *a:None):
+    journal=Path(journal);journal.parent.mkdir(parents=True,exist_ok=True)
+    with journal.open('a',encoding='utf-8') as log:
+        for i,row in enumerate(rows):
+            unchanged(row);src=Path(row['path']).resolve();dst=src.with_name(row['proposed_name'])
+            progress(i,len(rows),'Renaming '+src.name)
+            if src!=dst:
+                if dst.parent!=src.parent or dst.exists(): raise ValueError('Rename collision: '+str(dst))
+                event=dict(source=str(src),destination=str(dst),stage='planned')
+                log.write(json.dumps(event)+'\n');log.flush();os.fsync(log.fileno())
+                src.rename(dst);row['path']=str(dst)
+                event['stage']='complete';log.write(json.dumps(event)+'\n');log.flush()
+            progress(i+1,len(rows),'Renamed '+dst.name)
+    return rows
+
+def run_ffmpeg(args,folder,duration,progress):
+    log=Path(folder)/'ffmpeg.log'
+    with log.open('ab') as errors:
+        proc=subprocess.Popen([reel.tool('ffmpeg'),'-hide_banner','-nostdin','-v','error','-progress','pipe:1','-nostats',*map(str,args)],cwd=folder,stdout=subprocess.PIPE,stderr=errors,text=True,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        try:
+            for line in proc.stdout:
+                if line.startswith('out_time_us='):
+                    try: progress(min(1,max(0,int(line.split('=')[1])/1e6/duration)))
+                    except ValueError: pass
+            if proc.wait()!=0: raise RuntimeError(log.read_text(encoding='utf-8',errors='replace')[-3000:])
+        except BaseException:
+            if proc.poll() is None: proc.kill();proc.wait()
+            raise
+        finally:
+            proc.stdout.close()
+
+ENCODERS={
+    'h264_nvenc':['-c:v','h264_nvenc','-preset','p5','-rc','vbr','-cq','19','-b:v','0','-profile:v','high'],
+    'h264_qsv':['-c:v','h264_qsv','-preset','fast','-global_quality','20','-profile:v','high'],
+    'libx264':['-c:v','libx264','-preset','veryfast','-crf','18','-profile:v','high','-threads','2'],
+}
+
+def choose_encoder(size,mode='auto'):
+    if mode=='cpu':return 'libx264'
+    if mode!='auto':raise ValueError('Encoder mode must be auto or cpu')
+    w,h=SIZES[size]
+    for name in ['h264_nvenc','h264_qsv']:
+        try:
+            reel.run([reel.tool('ffmpeg'),'-v','error','-f','lavfi','-i',f'color=s={w}x{h}:r=30',
+                      '-frames:v','3','-pix_fmt','yuv420p',*ENCODERS[name],'-f','null','-'],timeout=30)
+            return name
+        except (RuntimeError,subprocess.TimeoutExpired):pass
+    return 'libx264'
+
+@contextmanager
+def export_lock(work):
+    # OS lock is released even after a crash; the lock file itself may remain.
+    with (work/'export.lock').open('a+b') as lock:
+        lock.seek(0);lock.write(b'0');lock.flush();lock.seek(0)
+        try:
+            if os.name=='nt':
+                import msvcrt
+                msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+            else:
+                import fcntl
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except OSError:raise RuntimeError('This export is already running.')
+        try:yield
+        finally:
+            lock.seek(0)
+            if os.name=='nt':msvcrt.locking(lock.fileno(),msvcrt.LK_UNLCK,1)
+            else:fcntl.flock(lock,fcntl.LOCK_UN)
+
+def valid_segment(path,frames,size):
+    try:
+        s=reel.video_stream(reel.probe(path))
+        return (int(s.get('nb_frames',0))==frames and (s['width'],s['height'])==SIZES[size]
+                and s.get('avg_frame_rate')=='30/1' and abs(float(s['duration'])-frames/30)<.04)
+    except Exception:return False
+
+def export(rows,output,size='4K',photo_seconds=5,zoom=True,progress=lambda *a:None,encoding_mode='auto'):
+    if not rows:raise ValueError('No media in this month.')
+    output=Path(output).resolve()
+    # Changes to sources, captions, ordering or render settings invalidate the cache.
+    fingerprint=dict(version=2,files=rows,size=size,photo_seconds=photo_seconds,zoom=zoom,encoding_mode=encoding_mode)
+    key=hashlib.sha256(json.dumps(fingerprint,sort_keys=True).encode()).hexdigest()
+    work=output.parent/'.monthly-summary-work'/key;work.mkdir(parents=True,exist_ok=True)
+    with export_lock(work):
+        return _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode)
+
+def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode):
+    if not rows: raise ValueError('No media in this month.')
+    if not 1<=photo_seconds<=30: raise ValueError('Photo duration must be 1–30 seconds.')
+    output=Path(output).resolve()
+    if output.exists(): raise ValueError('Output already exists; choose a new filename.')
+    if output.suffix.lower()!='.mp4': raise ValueError('Choose an MP4 output filename.')
+    output.parent.mkdir(parents=True,exist_ok=True)
+    progress(0,len(rows)+1,'Checking GPU encoder availability…')
+    encoder=choose_encoder(size,encoding_mode)
+    progress(0,len(rows)+1,'Encoder: '+encoder)
+    reel.write_json(work/'manifest.json',dict(files=rows,size=size,photo_seconds=photo_seconds,zoom=zoom))
+    w,h=SIZES[size];counts=[];segments=[]
+    for i,row in enumerate(rows):
+        unchanged(row);duration=float(row['duration']) if row['kind']=='video' else photo_seconds
+        frames=max(1,math.ceil(duration*30-1e-7));duration=frames/30;counts.append(frames)
+        step=lambda f:progress(i+f,len(rows)+1,f'[{encoder}] Exporting {i+1}/{len(rows)}: {Path(row["path"]).name}')
+        target=work/f'{i:05}.mov';segments.append(target)
+        if target.exists() and valid_segment(target,frames,size):
+            progress(i+1,len(rows)+1,f'Reusing verified segment {i+1}/{len(rows)}: {Path(row["path"]).name}')
+            continue
+        step(0);reel.caption_layer(row['capture_local'].replace('T',' '),w,h).save(work/'caption.png')
+        args=['-y','-filter_complex_threads','1','-threads','2'];color=''
+        if row['kind']=='video':
+            info=reel.probe(row['path']);stream=reel.video_stream(info);transfer=stream.get('color_transfer')
+            if transfer in {'smpte2084','arib-std-b67'}: color='zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=limited,'
+            elif stream.get('color_primaries')=='bt2020': raise ValueError('Export an SDR copy of this wide-gamut clip: '+row['path'])
+            args+=['-i',row['path']]
+            video=f'[0:{stream["index"]}]setpts=PTS-STARTPTS,{color}fps=30,scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1'
+            audio='0:a:0' if any(s.get('codec_type')=='audio' for s in info['streams']) else '2:a:0'
+        else:
+            photo=reel.open_photo(row['path']);reel.ImageOps.pad(photo,(w,h),method=reel.Image.Resampling.LANCZOS,color='black').save(work/'photo.png')
+            args+=['-i','photo.png']
+            if zoom:
+                t=f'(on/{max(1,frames-1)})'
+                video=f"[0:v]scale={w*2}:{h*2},zoompan=z='1+0.04*(3*{t}*{t}-2*{t}*{t}*{t})':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d={frames}:s={w}x{h}:fps=30"
+            else: video='[0:v]fps=30,setpts=PTS-STARTPTS,setsar=1'
+            audio='2:a:0'
+        args+=['-loop','1','-framerate','30','-i','caption.png']
+        if audio=='2:a:0': args+=['-f','lavfi','-i','anullsrc=r=48000:cl=stereo']
+        graph=(video+f',tpad=stop_mode=clone:stop_duration={duration},trim=end_frame={frames},setpts=N/(30*TB)[base];'+"[base][1:v]overlay=0:0:enable='lt(t,5)':shortest=1,format=yuv420p[v];"+f'[{audio}]asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad,atrim=end={duration}[a]')
+        partial_segment=work/f'{i:05}.partial.mov'
+        args+=['-filter_complex',graph,'-map','[v]','-map','[a]',*ENCODERS[encoder],'-video_track_timescale','30000','-c:a','pcm_s16le','-ar','48000','-ac','2','-t',duration,partial_segment]
+        try:run_ffmpeg(args,work,duration,step)
+        except RuntimeError:
+            if encoder=='libx264':raise
+            progress(i,len(rows)+1,'GPU encoding failed; retrying this segment on CPU')
+            start=args.index('-c:v');end=args.index('-video_track_timescale')
+            args[start:end]=ENCODERS['libx264'];encoder='libx264'
+            run_ffmpeg(args,work,duration,step)
+        if not valid_segment(partial_segment,frames,size):raise RuntimeError('Segment validation failed: '+row['path'])
+        partial_segment.replace(target)
+    listing=work/'concat.txt';listing.write_text(''.join(f"file '{p.name}'\n" for p in segments),encoding='ascii')
+    partial=work/'combined.mp4';total=sum(counts)/30
+    run_ffmpeg(['-y','-f','concat','-safe','1','-i',listing,'-map','0:v:0','-map','0:a:0','-c:v','copy','-video_track_timescale','30000','-c:a','aac','-b:a','192k','-movflags','+faststart',partial],work,total,lambda f:progress(len(rows)+f,len(rows)+1,'Joining and verifying monthly video'))
+    stream=reel.video_stream(reel.probe(partial))
+    if int(stream.get('nb_frames',0))!=sum(counts) or abs(float(stream['duration'])-total)>.04: raise RuntimeError('Final frame-count or duration check failed')
+    if output.exists(): raise ValueError('Output appeared during export; refusing overwrite.')
+    partial.rename(output);progress(len(rows)+1,len(rows)+1,'Complete: '+str(output))
+    return str(output)
+
+def cli():
+    p=argparse.ArgumentParser();p.add_argument('--folder',required=True);p.add_argument('--source',choices=['mobile','camera'],required=True);p.add_argument('--kind',choices=['photo','video'],required=True);p.add_argument('--month',default='');p.add_argument('--recursive',action='store_true');p.add_argument('--apply',action='store_true')
+    a=p.parse_args();progress=lambda n,total,text:print(f'[{n}/{total}] {text}',flush=True)
+    rows,issues=scan([dict(path=a.folder,type=a.source,kind=a.kind)],a.month,a.recursive,progress)
+    for row in rows: print(Path(row['path']).name+' -> '+row['proposed_name'])
+    for issue in issues: print('SKIPPED: '+json.dumps(issue))
+    if a.apply:
+        journal=runtime_dir()/'monthly-summary'/f'renames-{uuid.uuid4().hex}.jsonl'
+        rename(rows,journal,progress);print('Journal: '+str(journal))
+if __name__=='__main__':cli()
+
+
+def detect_folders(month, parents=None, progress=lambda *a:None):
+    """Find media by extension beneath month folders; no probing or renaming."""
+    from calendar import month_abbr, month_name
+    selected=datetime.strptime(month,'%Y-%m');year=selected.year;number=selected.month
+    roots=parents or ({'mobile':f'F:/MOBILE_UPLOADS/{year}','camera':f'D:/{year}'} if year<2024 else
+        {kind:f'G:/HOME_MEDIA_POST_2024/{label}/{year}' for kind,label in [('mobile','MOBILE_UPLOADS'),('camera','CAMERA_UPLOADS')]})
+    found=[];notes=[]
+    def matches(name):
+        words=re.findall(r'[a-z]+|\d+',name.lower())
+        if str(year) in words and any(len(w)==4 and w.isdigit() and w!=str(year) for w in words):return False
+        if any(len(w)==4 and w.isdigit() and w!=str(year) for w in words):return False
+        return (month_abbr[number].lower() in words or month_name[number].lower() in words or
+                bool(re.match(rf'^0?{number}(?:\D|$)',name)) or
+                bool(re.match(rf'^{year}[-_]0?{number}(?:\D|$)',name)))
+    for source,parent in roots.items():
+        root=Path(parent).resolve();progress(0,0,'Detecting '+str(root))
+        if not root.is_dir():notes.append('Not available: '+str(root));continue
+        children=sorted(p for p in root.iterdir() if p.is_dir() and matches(p.name))
+        if root.name==str(year):
+            scopes=children
+            if not scopes:notes.append(f'No {month} folder found under {root}');continue
+        else:scopes=children or [root]
+        by_kind={'video':set(),'photo':set()}
+        def error(e):raise e
+        for scope in scopes:
+            for folder,dirs,names in os.walk(scope,onerror=error):
+                dirs[:]=[d for d in dirs if not d.startswith('.')]
+                progress(0,0,'Checking subfolders: '+folder)
+                for name in names:
+                    ext=Path(name).suffix.lower()
+                    kind='photo' if ext in reel.PHOTO else 'video' if ext in reel.VIDEO|{'.wmv','.webm','.mpg','.mpeg'} else None
+                    if kind:by_kind[kind].add(folder)
+        for kind,folders in by_kind.items():
+            if folders:
+                common=os.path.commonpath(sorted(folders));found.append(dict(type=source,kind=kind,path=common))
+                notes.append(f'{source} {kind}: {common} ({len(folders)} media subfolders)')
+            else:notes.append(f'No {source} {kind} files found for {month}.')
+    return found,notes

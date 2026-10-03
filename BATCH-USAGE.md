@@ -24,3 +24,11 @@ Selection is video-first, preferring mobile within media type. A suspected scree
 ## Dump sorting
 
 `plan_mobile_dump.py --dump PATH --plan PLAN.json` reads capture dates and creates a move plan without changing files. Collision names receive a suffix; originals are never overwritten. Only trustworthy dated files are assigned to month folders. The October 1 run's private plan and completed move journal are under ignored `runtime/`. Undated files remain in Dump for review. The actual moves must be performed with checked absolute source/destination paths before starting the batch.
+
+## Historical timezone correction
+
+The optional private `configs/travel-timezones.local.json` profile is applied to new editor imports and archive batch scans. It contains `version`, `timezone_rules` (each with offset-aware `start_utc`, `end_utc`, and an IANA `timezone`), and optional `travel_review_dates`. Intervals are half-open and must not overlap. IANA zones include historical daylight saving changes.
+
+Only UTC container timestamps are converted. Embedded capture offsets, local EXIF timestamps, and camera clocks configured as local are preserved. Approximate travel boundaries are flagged in record warnings. Existing editor projects need reimporting to update their catalog.
+
+For a corrected batch, use a new work directory and optionally pass `--previous-work OLD_WORK` to reuse unchanged metadata while recalculating UTC-derived dates. `--timezone-profile PATH` selects an explicit profile. Rendering and selection start fresh; old rendered segments are not reused.

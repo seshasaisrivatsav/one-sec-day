@@ -47,6 +47,8 @@ def media_key(record):
 
 def scan(sources, cache_dir, progress=lambda text: None):
     """Scan every selected folder recursively, retaining undated files too."""
+    from capture_timezones import apply_profile
+    sources=[apply_profile(source) for source in sources]
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_file = cache_dir/'metadata.json'

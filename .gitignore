@@ -1,6 +1,11 @@
 # Local settings and credentials
 config.json
 config.local*.json
+configs/
+runtime/
+archive-months.csv
+archive-exceptions.csv
+ARCHIVE-USAGE.md
 .env
 .env.*
 
@@ -55,3 +60,6 @@ bin/*.exe
 bin/*.dll
 Thumbs.db
 .DS_Store
+
+# Packaged desktop builds (may include private local configuration)
+dist/

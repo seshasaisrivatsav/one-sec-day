@@ -126,6 +126,8 @@ def load_config(path):
         if source["video_clock"] not in {"utc", "local"}:
             raise ValueError("video_clock must be utc or local.")
         ZoneInfo(source["timezone"])
+        from capture_timezones import validate_rules
+        validate_rules(source)
         root = Path(source["path"]).expanduser().resolve()
         if not root.is_dir():
             raise ValueError(f"Source folder is unavailable: {root}")
@@ -217,8 +219,9 @@ def video_date(info, source, path):
     dt = parse_time(tags.get("creation_time"))
     if dt:
         if source["video_clock"] == "utc":
-            dt = dt.replace(tzinfo=dt.tzinfo or timezone.utc).astimezone(ZoneInfo(source["timezone"]))
-            warning = "Container UTC converted using source timezone; review travel dates."
+            from capture_timezones import localize_container, conversion_warning
+            dt, capture_zone = localize_container(dt, source)
+            warning = conversion_warning(dt,capture_zone,source)
         else:
             dt = dt.replace(tzinfo=None)
             warning = "Container clock treated as camera local time; verify the camera clock setting."

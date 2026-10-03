@@ -120,3 +120,8 @@ Nine tests cover dates, priorities, timezone handling, short-video photo fallbac
 | `config.example.json` | Portable configuration template |
 | `Setup.cmd` / `Start.cmd` | Windows setup and launch |
 | `test_*.py` | Automated tests |
+
+
+## Media Toolkit desktop app
+
+The [Media Toolkit](monthly_summary/README.md) provides full-length **4K monthly summaries**, rename previews, automatic media-folder detection, GPU encoding with CPU fallback, reusable export segments, and a Dump-to-month **Media Organizer**. Utilities is a reserved tab. Launch the Windows executable at `dist/MediaToolkit/MediaToolkit.exe` after building, or use `monthly_summary/Start-Media-Toolkit.cmd` from source. See the toolkit README for setup, build instructions, progress behavior, and cache locations.
