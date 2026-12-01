@@ -1,6 +1,6 @@
 # Media Toolkit
 
-A Windows desktop toolkit with three tabs: Monthly Summary, Utilities (reserved), and Media Organizer. This is separate from the one-second-per-day editor.
+A Windows desktop toolkit with three tabs: Monthly Summary, Utilities, and Media Organizer. This is separate from the one-second-per-day editor.
 
 ## Start
 
@@ -40,7 +40,7 @@ Collision suffixes are allocated without overwriting; already-correct names rema
 
 ## Export files and progress
 
-The UI shows per-file rename progress and FFmpeg encoding progress. The ordered filenames can be saved as a text file. Export defaults to your Windows Videos folder, but you choose the actual destination in the save dialog. Work files and an exact input manifest are kept in `.monthly-summary-work/<run-id>` beside the chosen output, separate from the final MP4. These intermediate MOVs can be large. Keep the app open until the operation finishes; closing during an active job is blocked. There is no cancel button. Retry the same export with the same files and settings to reuse completed segments.
+The UI shows per-file rename progress and FFmpeg encoding progress. The ordered filenames can be saved as a text file. Export defaults to your Windows Videos folder, but you choose the actual destination in the save dialog. Work files and an exact input manifest are kept in `.monthly-summary-work/<run-id>` beside the chosen output, separate from the final MP4. These intermediate MOVs can be large. Keep the app open until the operation finishes; closing during an active job is blocked. Pause/Resume and Stop controls are available during jobs. Retry the same export with the same files and settings to reuse completed segments.
 
 ## Verification
 
@@ -74,7 +74,7 @@ Files keep their names; only name collisions receive a numeric suffix. No existi
 
 Unknown dates, unsupported files, different capture years, and linked files/folders stay in Dump with explanations. RAW photos use ExifTool when available (PATH, or the existing Windows installation), otherwise a timestamp filename. The tool does not use file creation/modified time as a capture date. Source and destination paths, file sizes and modification times are checked again before moves.
 
-Utilities is a placeholder only, as requested. No utility-script execution UI has been implemented yet. While a job is running, tab switching and app closure are disabled so a move cannot race with an export in this window.
+Utilities supports phone/camera capture-date renaming and moving Dump media into matching year/month folders. Choose the operation, folder, and timezone, then preview and apply. While a job is running, tab switching and app closure are disabled so a move cannot race with an export in this window.
 
 Export can also be started directly after choosing folders: **Export monthly video** automatically scans if there is no current file list, then asks for the output filename. Renaming remains optional. If no dated media match the selected month, the tool explains what to check instead of leaving Export silently disabled.
 
@@ -109,3 +109,55 @@ Packaged rename/move journals are stored in `%LOCALAPPDATA%/MediaToolkit/runtime
 ```
 
 The test constructs all three tabs and exports a one-second 4K video using the bundled FFmpeg, then writes `result.json` or `error.txt`. Binaries are built locally; GitHub contains the source and build instructions, not the private configured executable bundle.
+
+
+## Utilities and timezone review
+
+Choose one of the four adapted phone/camera photo/video rename tools, or move phone/camera media from Dump into its archive year/month folders. Move mode can route to a different year alongside the current year; the original Media Organizer tab retains its same-year behavior. Existing destinations are never overwritten.
+
+Auto timezone mode keeps embedded capture offsets and applies the configured travel profile to UTC phone video timestamps. Camera local clocks and dates without offsets remain unchanged, with an explicit note when the timezone is unknown. Select or type an IANA zone (for example America/Chicago or Asia/Kolkata) to override: known instants are converted to that zone; naive local clocks are assigned the zone without shifting the clock. This changes proposed names/folders, not embedded media metadata. Preview shows timestamps including available offsets and the reason used. Changing settings invalidates the preview.
+
+Renaming may optionally filter by YYYY-MM. Move mode requires a Dump folder directly beneath a year folder and uses every dated file's resulting year/month. Include subfolders as needed. Preview does not change media; Apply performs the listed changes with a journal. Files with unknown dates, unsupported sidecars, or decoding errors stay untouched and appear in the issues list.
+
+Windows FFprobe, FFmpeg and ExifTool child processes run without console windows.
+
+
+## Optional Date modified fallback
+
+All three tabs offer **Use Date modified when capture date is missing**, off by default. Embedded dates and existing filename/folder date fallbacks retain priority. Only when those yield no usable date does this use the filesystem modification timestamp. Preview notes explicitly label DATE MODIFIED FALLBACK. Auto displays filesystem timestamps in America/Chicago; Utilities applies the selected timezone override if any. Filesystem timestamps do not use the travel profile. This does not repair unreadable media or bypass decoding failures, and does not rewrite embedded metadata.
+
+
+## Rename all media automatically
+
+Utilities defaults to **Rename all media — auto-detect phone/camera**. It scans supported photos, RAW photos, and videos together and proposes YYYY-MM-DD_HH-MM-SS.ext, with numeric collision suffixes. Device make/model metadata takes priority, then MOBILE_UPLOADS/CAMERA_UPLOADS ancestry. Ambiguous devices are explicitly marked unknown; ambiguous video container clocks are skipped until a manual phone/camera utility is selected. Date modified remains an optional last fallback for missing dates; unsupported and unreadable files stay untouched. Preview notes show media type, device classification, its basis, and date warnings.
+
+The source script `renameAllMedia.ps1 -Folder 'G:\media' -ModifiedFallback` previews; add `-Apply` to rename, `-Recurse` for subfolders, and optionally `-Timezone America/Chicago` or `-Month 2026-07`.
+
+
+### Unreadable media in rename utilities
+
+With Date modified fallback enabled, rename utilities and the rename CLI can propose names even if image/video metadata inspection fails. Preview notes mark UNREADABLE / UNVERIFIED MEDIA and include the failure. Classification in this case is extension-based with unknown device. Renaming does not repair media. Without fallback these files remain skipped. Monthly Summary and Media Organizer retain validation and do not bypass decoding errors.
+
+
+## Pause, resume and stop
+
+Both Monthly Summary and Media Organizer have **Pause / Resume** and **Stop** controls. During export, Pause suspends the active FFmpeg process; Resume continues the same segment. Stop terminates the active renderer, releases the export lock and leaves completed segments for retry. An incomplete segment is re-rendered on the next export; completed segments are reused when inputs/settings match.
+
+Scanning and file operations pause/stop between files; an in-flight metadata read or atomic move can finish first. Completed renames and moves are not rolled back. Rescan/re-preview after stopping those operations. Stop also works while paused. The app stays open, and closing an active job is blocked until you stop it.
+
+Recognizable phone/camera and Photos/Videos folder mismatches are rejected with guidance to use Auto-detect archive month. This prevents silently omitting media or applying the wrong source clock rules.
+
+## Monthly Summary review workflow
+
+1. Select a phone month folder and/or camera month folder. Photos and videos in their subfolders are read together. **Use individual photo / video folders** reveals the original four-input workflow and archive detection. Choose the month before scanning. A year parent also works, but reading all its media takes longer.
+2. Scan, then review the **Use** checkboxes. Search filters the visible list only; unchecked items are excluded from export and **Save file list**. Rename is optional and still applies to all scanned files, regardless of export checkboxes.
+3. **Find exact duplicates** hashes same-size files locally (no upload). It flags byte-identical copies but does not delete or automatically exclude them. Screenshot/screen-recording flags are filename or available metadata hints, not visual AI detection. **Exclude flagged** is optional; review the results.
+4. Export at 4K / 30 fps by default. All included videos play in capture order, then included photos. Estimates show selected counts, duration, content-dependent output-size range, approximate working-space needs, and available space. These are estimates, not hard limits. Existing final files are not overwritten.
+
+Folders, month, photo duration, output folder and export settings are remembered locally. **Save project** stores settings, exact scanned records and inclusion choices in JSON. **Open project** restores them without renaming or scanning again. Keep the original media available; export verifies recorded file size and modification time and asks you to rescan changed sources. A project contains local file paths, not copies of your media.
+
+Progress includes the current file, active elapsed time (excluding pauses), approximate remaining time, and reused-segment count. Remaining time is based on progress so far and can vary substantially for mixed-length clips or cache reuse.
+
+Captions show friendly local capture time, such as `Oct 1, 2026 · 11:17 AM CDT`, for the first five seconds (or the whole item if shorter). Explicit source offsets are preserved. Unknown local zones are labeled `local time`; an offset that cannot be matched safely to the configured timezone is shown as `UTC±HH:MM`.
+
+**Clear completed cache** shows the size eligible for cleanup and asks before removing it. It removes only this version's marked completed render caches beside the selected output folder. Exported MP4s, interrupted caches, and older unmarked caches are preserved. Caches are not automatically deleted on exit. Preferences are in `runtime/monthly-summary/preferences.json` for source runs, or `%LOCALAPPDATA%/MediaToolkit/runtime/monthly-summary/preferences.json` in the executable. Source and packaged preferences are independent.

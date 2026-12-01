@@ -6,17 +6,24 @@ from contextlib import contextmanager
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from monthly_summary.paths import runtime_dir
+from monthly_summary import job_control
 import daily_reel as reel
 from capture_timezones import apply_profile
 SIZES={'1080p':(1920,1080),'2K':(2560,1440),'4K':(3840,2160)}
 
-def scan(sources,month,recursive=False,progress=lambda *a:None):
+def scan(sources,month,recursive=False,progress=lambda *a:None,timezone_override=None,modified_fallback=False,allow_unreadable_fallback=False):
     if month: datetime.strptime(month,'%Y-%m')
     files=[];seen=set()
     for source in sources:
         root=Path(source['path']).resolve()
         if not root.is_dir(): raise ValueError('Folder unavailable: '+str(root))
-        extensions=reel.PHOTO if source['kind']=='photo' else reel.VIDEO | {'.wmv','.webm','.mpg','.mpeg'}
+        parts={p.lower() for p in root.parts}
+        if 'mobile_uploads' in parts and source['type'] not in {'mobile','auto'}:raise ValueError('Phone folder entered in a Camera field. Use Auto-detect archive month.')
+        if 'camera_uploads' in parts and source['type'] not in {'camera','auto'}:raise ValueError('Camera folder entered in a Phone field. Use Auto-detect archive month.')
+        expected='video' if root.name.lower() in {'video','videos','vid','vids'} else 'photo' if root.name.lower() in {'photo','photos','pic','pics','pictures','images'} else None
+        if expected and source['kind'] not in {expected,'auto'}:raise ValueError(f'This is a {expected} folder in the wrong field. Use Auto-detect archive month.')
+        extensions=reel.PHOTO | reel.RAW if source['kind']=='photo' else reel.VIDEO | {'.wmv','.webm','.mpg','.mpeg'}
+        if source['kind']=='auto':extensions=reel.PHOTO | reel.RAW | reel.VIDEO | {'.wmv','.webm','.mpg','.mpeg'}
         def error(e): raise e
         for folder,dirs,names in os.walk(root,onerror=error):
             dirs[:]=sorted(d for d in dirs if not d.startswith('.')) if recursive else []
@@ -28,8 +35,26 @@ def scan(sources,month,recursive=False,progress=lambda *a:None):
     for i,(path,source) in enumerate(files):
         progress(i,len(files),'Reading '+path.name)
         try:
-            config=apply_profile(dict(type=source['type'],timezone='America/Chicago',video_clock='utc' if source['type']=='mobile' else 'local'))
-            record=reel.describe(path,config);captured=reel.parse_time(record['capture_local'])
+            detected=source['type']; detection_note=''
+            try:
+                if detected=='auto':
+                    from monthly_summary.detection import detect
+                    detected,detection_note=detect(path)
+                from monthly_summary.metadata import describe
+                record=describe(path,detected,timezone_override,modified_fallback)
+                if detection_note:record['warnings']=detection_note+' | '+record.get('warnings','')
+            except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as error:
+                if not (modified_fallback and allow_unreadable_fallback):raise
+                from zoneinfo import ZoneInfo
+                zone=ZoneInfo(timezone_override or 'America/Chicago')
+                fallback_stamp=datetime.fromtimestamp(path.stat().st_mtime,zone)
+                kind='photo' if path.suffix.lower() in reel.PHOTO | reel.RAW else 'video'
+                record=dict(path=str(path),source='unknown',kind=kind,duration=0,
+                    capture_local=fallback_stamp.isoformat(),date_source='filesystem Date modified fallback',
+                    warnings=f'{kind.title()} / device unknown. UNREADABLE / UNVERIFIED MEDIA — DATE MODIFIED FALLBACK ({zone.key}). Renaming only; file contents are not repaired. Metadata error: {error}')
+            if detected=='unknown' and record.get('date_source')=='container creation_time':
+                raise ValueError('Phone/camera unknown: container clock may be UTC or camera local. Select a phone/camera utility to specify the source.')
+            captured=reel.parse_time(record['capture_local'])
             if not captured: raise ValueError('No trustworthy capture date; filesystem dates are not used.')
             if month and captured.strftime('%Y-%m')!=month: continue
             stamp=captured.strftime('%Y-%m-%d_%H-%M-%S');stat=path.stat()
@@ -66,19 +91,25 @@ def rename(rows,journal,progress=lambda *a:None):
     return rows
 
 def run_ffmpeg(args,folder,duration,progress):
+    job_control.checkpoint();control=job_control.current()
     log=Path(folder)/'ffmpeg.log'
     with log.open('ab') as errors:
         proc=subprocess.Popen([reel.tool('ffmpeg'),'-hide_banner','-nostdin','-v','error','-progress','pipe:1','-nostats',*map(str,args)],cwd=folder,stdout=subprocess.PIPE,stderr=errors,text=True,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         try:
+            if control:control.attach(proc)
+            job_control.checkpoint()
             for line in proc.stdout:
+                job_control.checkpoint()
                 if line.startswith('out_time_us='):
                     try: progress(min(1,max(0,int(line.split('=')[1])/1e6/duration)))
                     except ValueError: pass
-            if proc.wait()!=0: raise RuntimeError(log.read_text(encoding='utf-8',errors='replace')[-3000:])
+            code=proc.wait();job_control.checkpoint()
+            if code!=0: raise RuntimeError(log.read_text(encoding='utf-8',errors='replace')[-3000:])
         except BaseException:
             if proc.poll() is None: proc.kill();proc.wait()
             raise
         finally:
+            if control:control.detach()
             proc.stdout.close()
 
 ENCODERS={
@@ -129,7 +160,7 @@ def export(rows,output,size='4K',photo_seconds=5,zoom=True,progress=lambda *a:No
     if not rows:raise ValueError('No media in this month.')
     output=Path(output).resolve()
     # Changes to sources, captions, ordering or render settings invalidate the cache.
-    fingerprint=dict(version=2,files=rows,size=size,photo_seconds=photo_seconds,zoom=zoom,encoding_mode=encoding_mode)
+    fingerprint=dict(version=3,files=rows,size=size,photo_seconds=photo_seconds,zoom=zoom,encoding_mode=encoding_mode)
     key=hashlib.sha256(json.dumps(fingerprint,sort_keys=True).encode()).hexdigest()
     work=output.parent/'.monthly-summary-work'/key;work.mkdir(parents=True,exist_ok=True)
     with export_lock(work):
@@ -142,6 +173,8 @@ def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode):
     if output.exists(): raise ValueError('Output already exists; choose a new filename.')
     if output.suffix.lower()!='.mp4': raise ValueError('Choose an MP4 output filename.')
     output.parent.mkdir(parents=True,exist_ok=True)
+    # A retry to another output is incomplete until its final file is published.
+    (work/'completed.json').unlink(missing_ok=True)
     progress(0,len(rows)+1,'Checking GPU encoder availability…')
     encoder=choose_encoder(size,encoding_mode)
     progress(0,len(rows)+1,'Encoder: '+encoder)
@@ -155,7 +188,8 @@ def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode):
         if target.exists() and valid_segment(target,frames,size):
             progress(i+1,len(rows)+1,f'Reusing verified segment {i+1}/{len(rows)}: {Path(row["path"]).name}')
             continue
-        step(0);reel.caption_layer(row['capture_local'].replace('T',' '),w,h).save(work/'caption.png')
+        from monthly_summary.summary_services import timestamp
+        step(0);reel.caption_layer(timestamp(row['capture_local']),w,h).save(work/'caption.png')
         args=['-y','-filter_complex_threads','1','-threads','2'];color=''
         if row['kind']=='video':
             info=reel.probe(row['path']);stream=reel.video_stream(info);transfer=stream.get('color_transfer')
@@ -188,17 +222,21 @@ def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode):
         partial_segment.replace(target)
     listing=work/'concat.txt';listing.write_text(''.join(f"file '{p.name}'\n" for p in segments),encoding='ascii')
     partial=work/'combined.mp4';total=sum(counts)/30
-    run_ffmpeg(['-y','-f','concat','-safe','1','-i',listing,'-map','0:v:0','-map','0:a:0','-c:v','copy','-video_track_timescale','30000','-c:a','aac','-b:a','192k','-movflags','+faststart',partial],work,total,lambda f:progress(len(rows)+f,len(rows)+1,'Joining and verifying monthly video'))
+    run_ffmpeg(['-y','-f','concat','-safe','1','-i',listing.name,'-map','0:v:0','-map','0:a:0','-c:v','copy','-video_track_timescale','30000','-c:a','aac','-b:a','192k','-movflags','+faststart',partial],work,total,lambda f:progress(len(rows)+f,len(rows)+1,'Joining and verifying monthly video'))
     stream=reel.video_stream(reel.probe(partial))
     if int(stream.get('nb_frames',0))!=sum(counts) or abs(float(stream['duration'])-total)>.04: raise RuntimeError('Final frame-count or duration check failed')
     if output.exists(): raise ValueError('Output appeared during export; refusing overwrite.')
-    partial.rename(output);progress(len(rows)+1,len(rows)+1,'Complete: '+str(output))
+    job_control.checkpoint()
+    partial.rename(output)
+    reel.write_json(work/'completed.json',dict(output=str(output),bytes=output.stat().st_size))
+    progress(len(rows)+1,len(rows)+1,'Complete: '+str(output))
     return str(output)
 
 def cli():
-    p=argparse.ArgumentParser();p.add_argument('--folder',required=True);p.add_argument('--source',choices=['mobile','camera'],required=True);p.add_argument('--kind',choices=['photo','video'],required=True);p.add_argument('--month',default='');p.add_argument('--recursive',action='store_true');p.add_argument('--apply',action='store_true')
+    p=argparse.ArgumentParser();p.add_argument('--folder',required=True);p.add_argument('--source',choices=['mobile','camera','auto'],required=True);p.add_argument('--kind',choices=['photo','video','auto'],required=True);p.add_argument('--month',default='');p.add_argument('--recursive',action='store_true');p.add_argument('--apply',action='store_true')
+    p.add_argument('--modified-fallback',action='store_true');p.add_argument('--timezone')
     a=p.parse_args();progress=lambda n,total,text:print(f'[{n}/{total}] {text}',flush=True)
-    rows,issues=scan([dict(path=a.folder,type=a.source,kind=a.kind)],a.month,a.recursive,progress)
+    rows,issues=scan([dict(path=a.folder,type=a.source,kind=a.kind)],a.month,a.recursive,progress,timezone_override=a.timezone,modified_fallback=a.modified_fallback,allow_unreadable_fallback=True)
     for row in rows: print(Path(row['path']).name+' -> '+row['proposed_name'])
     for issue in issues: print('SKIPPED: '+json.dumps(issue))
     if a.apply:

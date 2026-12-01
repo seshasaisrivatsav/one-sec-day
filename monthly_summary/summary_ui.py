@@ -1,0 +1,204 @@
+"""Monthly Summary workflow, layered over the shared job and tab controls."""
+from pathlib import Path
+import time,re,shutil
+from PySide6 import QtCore,QtWidgets
+from monthly_summary import core,summary_services as services
+
+def enhanced_window(Base):
+    class SummaryWindow(Base):
+        def __init__(self):
+            self.ready=False
+            super().__init__()
+            self.resize(1380,950);self.tabs.setCurrentIndex(0)
+            root=self.tabs.widget(0);layout=root.layout()
+            self.setStyleSheet('''QMainWindow,QTabWidget::pane {background:#141c28;color:#e6edf7;}
+                QWidget {font-size:13px;background:#141c28;color:#e6edf7;} QLabel,QGroupBox,QCheckBox {color:#e6edf7;}
+                QGroupBox {border:1px solid #35445b;border-radius:8px;margin-top:12px;padding:14px;}
+                QGroupBox::title {subcontrol-origin:margin;left:12px;}
+                QLineEdit,QDateEdit,QSpinBox,QComboBox,QPlainTextEdit,QTableWidget {background:#1d293b;color:#e6edf7;border:1px solid #40516a;padding:5px;selection-background-color:#245e91;}
+                QPushButton {background:#293b53;color:#e6edf7;border:1px solid #48607d;border-radius:5px;padding:8px 12px;}
+                QPushButton:hover {background:#365576;} QPushButton:disabled {color:#8894a5;background:#242c39;}
+                QPushButton#primary {background:#146fc0;border-color:#3699e9;font-weight:bold;}
+                QHeaderView::section,QTabBar::tab {background:#25344a;color:#e6edf7;padding:8px;border:0;}
+                QTabBar::tab:selected {background:#146fc0;}
+                QProgressBar {border:1px solid #40516a;border-radius:4px;text-align:center;color:#fff;min-height:20px;}
+                QProgressBar::chunk {background:#278bd7;}
+            ''')
+            self.inputs.setTitle('Individual folders (optional)');self.inputs.hide()
+            sources=QtWidgets.QGroupBox('1  ·  Sources');grid=QtWidgets.QGridLayout(sources)
+            self.parents={}
+            for i,(source,label) in enumerate([('mobile','Phone folder'),('camera','Camera folder')]):
+                edit=QtWidgets.QLineEdit();edit.setPlaceholderText('Select a month folder containing photos and videos')
+                button=QtWidgets.QPushButton('Browse…');button.clicked.connect(lambda checked=False,e=edit:self.browse(e))
+                grid.addWidget(QtWidgets.QLabel(label),i,0);grid.addWidget(edit,i,1);grid.addWidget(button,i,2)
+                self.parents[source]=edit;edit.textChanged.connect(self.invalidate)
+            self.advanced=QtWidgets.QCheckBox('Use individual photo / video folders');self.advanced.toggled.connect(self.inputs.setVisible);self.advanced.toggled.connect(self.invalidate)
+            grid.addWidget(self.advanced,2,0,1,2)
+            # Month remains visible in either folder mode.
+            self.inputs.layout().removeWidget(self.month);grid.addWidget(self.month,2,2)
+            self.source_panel=sources;layout.insertWidget(2,sources)
+            project_bar=QtWidgets.QHBoxLayout();layout.insertLayout(2,project_bar)
+            self.open_project_button=QtWidgets.QPushButton('Open project…');self.save_project_button=QtWidgets.QPushButton('Save project…')
+            project_bar.addWidget(self.open_project_button);project_bar.addWidget(self.save_project_button);project_bar.addStretch()
+            self.open_project_button.clicked.connect(self.open_project);self.save_project_button.clicked.connect(self.save_project)
+            self.scan_button.setText('Scan media');self.rename_button.setText('Rename files (optional)');self.export_button.setText('Export monthly video…');self.export_button.setObjectName('primary')
+            review=QtWidgets.QHBoxLayout();layout.insertLayout(layout.indexOf(self.table),review)
+            self.search=QtWidgets.QLineEdit();self.search.setPlaceholderText('Filter filenames, dates or flags…');self.search.textChanged.connect(self.filter_rows)
+            self.duplicates=QtWidgets.QPushButton('Find exact duplicates');self.duplicates.clicked.connect(self.find_duplicates)
+            self.include_all=QtWidgets.QPushButton('Include all');self.include_all.clicked.connect(lambda:self.include_rows(True))
+            self.exclude_flags=QtWidgets.QPushButton('Exclude flagged');self.exclude_flags.clicked.connect(lambda:self.include_rows(False,True))
+            for widget in [self.search,self.duplicates,self.include_all,self.exclude_flags]:review.addWidget(widget)
+            self.table.setColumnCount(7);self.table.setHorizontalHeaderLabels(['Use','Type / source','Capture time','Filename','Planned name','Flags','Notes'])
+            self.table.setAlternatingRowColors(False);self.table.itemChanged.connect(self.item_changed)
+            self.estimate_label=QtWidgets.QLabel();self.estimate_label.setWordWrap(True);layout.insertWidget(layout.indexOf(self.settings),self.estimate_label)
+            outbar=QtWidgets.QHBoxLayout();layout.insertLayout(layout.indexOf(self.settings),outbar)
+            self.output_dir=QtWidgets.QLineEdit(str(Path.home()/'Videos'));browse=QtWidgets.QPushButton('Output folder…');browse.clicked.connect(lambda:self.browse(self.output_dir))
+            self.cache_button=QtWidgets.QPushButton('Clear completed cache…');self.cache_button.clicked.connect(self.clear_cache)
+            outbar.addWidget(self.output_dir,1);outbar.addWidget(browse);outbar.addWidget(self.cache_button);self.output_browse=browse
+            self.metrics=QtWidgets.QLabel('');layout.insertWidget(layout.indexOf(self.progress)+1,self.metrics)
+            self.timer=QtCore.QTimer(self);self.timer.setInterval(1000);self.timer.timeout.connect(self.tick)
+            self.elapsed=0;self.fraction=0;self.reused=set();self.last_tick=time.monotonic()
+            self.preferences_timer=QtCore.QTimer(self);self.preferences_timer.setSingleShot(True);self.preferences_timer.timeout.connect(self.save_preferences)
+            for e,_,_ in self.folders:e.textChanged.connect(self.changed)
+            for e in self.parents.values():e.textChanged.connect(self.changed)
+            for signal in [self.month.dateChanged,self.recursive.toggled,self.modified_fallback.toggled,self.advanced.toggled,self.resolution.currentTextChanged,self.seconds.valueChanged,self.zoom.toggled,self.encoder.currentIndexChanged,self.output_dir.textChanged]:signal.connect(self.changed)
+            try:self.restore_settings(services.load_preferences())
+            except (ValueError,TypeError,AttributeError):self.log.appendPlainText('Some saved settings were invalid; using defaults.')
+            self.ready=True;self.update_buttons();self.refresh_estimate()
+
+        def settings_data(self):
+            return dict(parents={k:e.text() for k,e in self.parents.items()},folders=[e.text() for e,_,_ in self.folders],advanced=self.advanced.isChecked(),month=self.month.date().toString('yyyy-MM'),recursive=self.recursive.isChecked(),fallback=self.modified_fallback.isChecked(),resolution=self.resolution.currentText(),seconds=self.seconds.value(),zoom=self.zoom.isChecked(),encoder=self.encoder.currentData(),output_dir=self.output_dir.text())
+
+        def restore_settings(self,data):
+            for k,e in self.parents.items():e.setText(str(data.get('parents',{}).get(k,'')))
+            for (e,_,_),value in zip(self.folders,data.get('folders',[])):e.setText(str(value))
+            date=QtCore.QDate.fromString(str(data.get('month',''))+'-01','yyyy-MM-dd')
+            if date.isValid():self.month.setDate(date)
+            for widget,key,default in [(self.advanced,'advanced',False),(self.recursive,'recursive',True),(self.modified_fallback,'fallback',False),(self.zoom,'zoom',True)]:widget.setChecked(bool(data.get(key,default)))
+            self.resolution.setCurrentText(data.get('resolution','4K'));self.seconds.setValue(int(data.get('seconds',5)))
+            self.encoder.setCurrentIndex(max(0,self.encoder.findData(data.get('encoder','auto'))));self.output_dir.setText(str(data.get('output_dir',Path.home()/'Videos')))
+
+        def changed(self,*args):
+            if self.ready:self.preferences_timer.start(400);self.refresh_estimate()
+
+        def save_preferences(self):
+            try:services.save_json(services.preferences_path(),self.settings_data())
+            except OSError as e:self.log.appendPlainText('Could not save preferences: '+str(e))
+
+        def invalidate(self,*args):
+            super().invalidate(*args)
+            if self.ready:self.refresh_estimate()
+
+        def update_buttons(self):
+            super().update_buttons()
+            if not self.ready:return
+            busy=self.job is not None
+            for widget in [self.source_panel,self.table,self.open_project_button,self.save_project_button,self.duplicates,self.include_all,self.exclude_flags,self.output_dir,self.output_browse,self.cache_button]:widget.setEnabled(not busy)
+            self.export_button.setEnabled(not busy and (bool(services.selected(self.rows)) or (not self.rows and (any(e.text().strip() for e in self.parents.values()) or any(e.text().strip() for e,_,_ in self.folders)))))
+
+        def scan(self):
+            if self.advanced.isChecked():return super().scan()
+            sources=[dict(path=e.text().strip(),type=k,kind='auto') for k,e in self.parents.items() if e.text().strip()]
+            if not sources:QtWidgets.QMessageBox.information(self,'Choose sources','Choose at least one phone or camera folder.');self.export_after_scan=False;return
+            month=self.month.date().toString('yyyy-MM');fallback=self.modified_fallback.isChecked()
+            self.rows=[];self.populate();self.start('scan',lambda p:core.scan(sources,month,True,p,modified_fallback=fallback))
+
+        def populate(self):
+            self.table.blockSignals(True);self.table.setRowCount(len(self.rows))
+            for i,row in enumerate(self.rows):
+                values=['',row['kind']+' / '+row['source'],services.timestamp(row['capture_local']),Path(row['path']).name,row['proposed_name'],', '.join(services.flags(row)),row.get('warnings','')]
+                for col,value in enumerate(values):
+                    item=QtWidgets.QTableWidgetItem(value);item.setToolTip(row['path']+'\n'+row['capture_local']+'\n'+str(row.get('duplicate_of','')))
+                    if col==0:item.setFlags(item.flags()|QtCore.Qt.ItemIsUserCheckable);item.setCheckState(QtCore.Qt.Checked if row.get('included',True) else QtCore.Qt.Unchecked)
+                    self.table.setItem(i,col,item)
+            self.table.blockSignals(False)
+            if self.ready:self.filter_rows();self.refresh_estimate();self.update_buttons()
+
+        def item_changed(self,item):
+            if item.column()==0 and item.row()<len(self.rows):self.rows[item.row()]['included']=item.checkState()==QtCore.Qt.Checked;self.refresh_estimate();self.update_buttons()
+
+        def filter_rows(self,*args):
+            query=self.search.text().lower()
+            for i,row in enumerate(self.rows):self.table.setRowHidden(i,query not in (' '.join(str(v) for v in row.values())+' '.join(services.flags(row))).lower())
+
+        def include_rows(self,value,flagged=False):
+            for row in self.rows:
+                if not flagged or services.flags(row):row['included']=value
+            self.populate()
+
+        def refresh_estimate(self):
+            e=services.estimate(self.rows,self.resolution.currentText(),self.seconds.value());free=''
+            try:free=' · Free space: '+services.bytes_text(shutil.disk_usage(self.output_dir.text()).free)
+            except OSError:pass
+            self.estimate_label.setText(f"2  ·  Review: {e['videos']} videos + {e['photos']} photos selected · Duration {services.duration(e['seconds'])}\nApproximate output {services.bytes_text(e['low'])}–{services.bytes_text(e['high'])} · Working space ~{services.bytes_text(e['working'])}{free}")
+
+        def find_duplicates(self):self.start('duplicates',lambda p:services.find_duplicates(self.rows,p))
+
+        def on_result(self,result):
+            if self.action=='duplicates':
+                for row in self.rows:row.pop('duplicate_of',None);row.update({'duplicate_of':result[row['path']]} if row['path'] in result else {})
+                self.populate();self.status.setText(f'{len(result)} exact duplicates flagged. Review checkboxes before export.')
+            elif self.action=='cache':self.status.setText(f"Freed {services.bytes_text(result['freed'])}; {result['skipped']} active caches skipped.")
+            else:
+                super().on_result(result)
+                if self.action=='detect':self.advanced.setChecked(True)
+            self.refresh_estimate()
+
+        def start(self,action,fn):
+            self.elapsed=0;self.fraction=0;self.reused=set();self.last_tick=time.monotonic();super().start(action,fn);self.timer.start()
+
+        def on_progress(self,n,total,text):
+            super().on_progress(n,total,text);self.fraction=n/total if total else 0
+            match=re.search(r'Reusing verified segment (\d+)',text)
+            if match:self.reused.add(match.group(1))
+
+        def tick(self):
+            now=time.monotonic()
+            if self.job and not self.job.control.paused:self.elapsed+=now-self.last_tick
+            self.last_tick=now
+            remaining=services.duration(self.elapsed*(1-self.fraction)/self.fraction) if self.elapsed>5 and .03<self.fraction<1 else 'Estimating…'
+            self.metrics.setText(f'Active time {services.duration(self.elapsed)} · Approx. remaining {remaining} · {len(self.reused)} segments reused')
+
+        def on_finished(self):self.tick();self.timer.stop();super().on_finished()
+
+        def clear_cache(self):
+            try:amount=sum(size for _,size in services.completed_caches(self.output_dir.text()))
+            except OSError as e:QtWidgets.QMessageBox.warning(self,'Cache unavailable',str(e));return
+            if QtWidgets.QMessageBox.question(self,'Clear completed cache',f'Completed cache: {services.bytes_text(amount)}. Clear it? Interrupted jobs and exported videos are preserved.')==QtWidgets.QMessageBox.Yes:
+                directory=self.output_dir.text();self.start('cache',lambda p:services.clear_completed(directory,p))
+
+        def save_project(self):
+            path,_=QtWidgets.QFileDialog.getSaveFileName(self,'Save project','monthly-summary.json','Project (*.json)')
+            if path:
+                try:services.save_project(path,self.settings_data(),self.rows,self.issues);self.status.setText('Project saved: '+path)
+                except (OSError,ValueError) as e:QtWidgets.QMessageBox.warning(self,'Save failed',str(e))
+
+        def save_list(self):
+            path,_=QtWidgets.QFileDialog.getSaveFileName(self,'Save included filenames','monthly-files.txt','Text (*.txt)')
+            if path:
+                try:Path(path).write_text('\n'.join(f'{i+1}. {r["kind"]} | {r["capture_local"]} | {r["path"]}' for i,r in enumerate(services.selected(self.rows))),encoding='utf-8')
+                except OSError as e:QtWidgets.QMessageBox.warning(self,'Save failed',str(e))
+
+        def open_project(self):
+            path,_=QtWidgets.QFileDialog.getOpenFileName(self,'Open project','','Project (*.json)')
+            if not path:return
+            try:
+                data=services.load_project(path);self.restore_settings(data['settings']);self.rows=data['rows'];self.issues=data['issues'];self.populate()
+                missing=sum(not Path(r['path']).is_file() for r in self.rows);self.status.setText(f'Project loaded: {len(self.rows)} media, {missing} missing. Export also checks whether sources have changed.')
+            except (OSError,ValueError,TypeError,KeyError) as e:QtWidgets.QMessageBox.warning(self,'Open failed',str(e))
+
+        def export(self):
+            if not self.rows:self.export_after_scan=True;self.scan();return
+            rows=services.render_rows(self.rows)
+            if not rows:return
+            default=str(Path(self.output_dir.text())/(self.month.date().toString('yyyy_MM')+'_summary.mp4'))
+            output,_=QtWidgets.QFileDialog.getSaveFileName(self,'Export monthly summary',default,'MP4 (*.mp4)')
+            if not output:return
+            self.output_dir.setText(str(Path(output).parent));self.save_preferences()
+            size=self.resolution.currentText();seconds=self.seconds.value();zoom=self.zoom.isChecked();mode=self.encoder.currentData()
+            self.start('export',lambda p:core.export(rows,output,size,seconds,zoom,p,encoding_mode=mode))
+
+        def closeEvent(self,event):
+            super().closeEvent(event)
+            if event.isAccepted():self.save_preferences()
+    return SummaryWindow

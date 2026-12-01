@@ -10,28 +10,16 @@ PHOTO=core.reel.PHOTO|core.reel.RAW
 def beneath(path,root):
     return path==root or root in path.parents
 
-def capture(path,source):
-    if path.suffix.lower() not in core.reel.RAW:
-        config=core.apply_profile(dict(type=source,timezone='America/Chicago',video_clock='utc' if source=='mobile' else 'local'))
-        row=core.reel.describe(path,config)
-        return row['capture_local'],row.get('warnings','')
-    tool=shutil.which('exiftool')
-    if not tool:
-        candidate=Path.home()/'Downloads/exiftool-13.32_64/exiftool-13.32_64/exiftool.exe'
-        if candidate.exists():tool=str(candidate)
-    if tool:
-        result=subprocess.run([tool,'-json','-DateTimeOriginal','-CreateDate','-OffsetTimeOriginal',str(path)],capture_output=True,check=True,timeout=60)
-        metadata=json.loads(result.stdout)[0]
-        for key in ['DateTimeOriginal','CreateDate']:
-            dt=core.reel.parse_time(metadata.get(key))
-            if dt:return dt.isoformat(),'RAW '+key+'; camera local clock'
-    stamp,_,warning=core.reel.filename_date(path)
-    return stamp,warning or 'RAW filename timestamp fallback'
+def capture(path,source,timezone_override=None,modified_fallback=False):
+    from monthly_summary.metadata import describe
+    row=describe(path,source,timezone_override,modified_fallback)
+    return row['capture_local'],row.get('warnings','')
+
 
 def month_directory(yearroot,month):
     names={calendar.month_abbr[month].lower(),calendar.month_name[month].lower()}
     candidates=[]
-    for p in yearroot.iterdir():
+    for p in (yearroot.iterdir() if yearroot.exists() else []):
         if not p.is_dir() or p.name.lower()=='dump':continue
         words=re.findall(r'[a-z]+|\d+',p.name.lower())
         if any(len(w)==4 and w.isdigit() and w!=yearroot.name for w in words):continue
@@ -45,7 +33,7 @@ def media_directory(month,kind):
     if len(matches)>1:raise ValueError('Multiple '+kind+' folders: '+', '.join(str(p) for p in matches))
     return matches[0] if matches else month/('Photos' if kind=='photo' else 'Videos')
 
-def plan(dump,source='camera',recursive=True,progress=lambda *a:None):
+def plan(dump,source='camera',recursive=True,progress=lambda *a:None,timezone_override=None,allow_other_years=False,modified_fallback=False):
     supplied=Path(dump).absolute();root=supplied.resolve()
     if not root.is_dir():raise ValueError('Dump folder not found.')
     if root!=supplied or supplied.is_symlink() or getattr(supplied,'is_junction',lambda:False)():raise ValueError('Choose a real folder, not a linked directory.')
@@ -69,13 +57,14 @@ def plan(dump,source='camera',recursive=True,progress=lambda *a:None):
     for i,p in enumerate(files):
         progress(i,len(files),'Reading '+p.name)
         try:
-            stamp,warning=capture(p,source);dt=core.reel.parse_time(stamp)
+            stamp,warning=capture(p,source,timezone_override,modified_fallback);dt=core.reel.parse_time(stamp)
             if not dt:raise ValueError('No trustworthy capture date; left in Dump.')
-            if str(dt.year)!=yearroot.name:raise ValueError(f'Capture year {dt.year} differs from destination year {yearroot.name}; left in Dump.')
+            if not allow_other_years and str(dt.year)!=yearroot.name:raise ValueError(f'Capture year {dt.year} differs from destination year {yearroot.name}; left in Dump.')
             kind='photo' if p.suffix.lower() in PHOTO else 'video'
-            folder=media_directory(month_directory(yearroot,dt.month),kind)
+            target_year=yearroot.parent/str(dt.year) if allow_other_years else yearroot
+            folder=media_directory(month_directory(target_year,dt.month),kind)
             resolved=folder.resolve()
-            if not beneath(resolved,yearroot) or beneath(resolved,root):raise ValueError('Destination is outside the year folder or inside Dump.')
+            if not beneath(resolved,target_year) or beneath(resolved,root):raise ValueError('Destination is outside the year folder or inside Dump.')
             dest=folder/p.name;counter=1
             while dest.exists() or str(dest).casefold() in reserved:
                 dest=folder/f'{p.stem}_{counter}{p.suffix}';counter+=1
@@ -84,15 +73,20 @@ def plan(dump,source='camera',recursive=True,progress=lambda *a:None):
         except Exception as e:issues.append(dict(path=str(p),reason=str(e)))
     rows.sort(key=lambda r:(r['capture'],r['source']))
     progress(len(files),len(files),f'{len(rows)} ready to move; {len(issues)} left for review')
-    return dict(dump=str(root),yearroot=str(yearroot),rows=rows,issues=issues)
+    return dict(dump=str(root),yearroot=str(yearroot),archive_root=str(yearroot.parent) if allow_other_years else None,rows=rows,issues=issues)
 
 def move(plan,journal,progress=lambda *a:None):
     root=Path(plan['dump']).resolve();yearroot=Path(plan['yearroot']).resolve()
     if root.parent!=yearroot:raise ValueError('Invalid year destination.')
+    archive=Path(plan['archive_root']).resolve() if plan.get('archive_root') else None
+    if archive is not None and archive!=yearroot.parent:raise ValueError('Invalid archive destination.')
+    def destination_valid(dst):
+        target_year=archive/str(core.reel.parse_time(row['capture']).year) if archive else yearroot
+        return beneath(dst.resolve(),target_year) and not beneath(dst.resolve(),root)
     # Validate EVERY source and target before moving any files.
     for row in plan['rows']:
         src=Path(row['source']);dst=Path(row['destination'])
-        if src.resolve()!=src or not beneath(src.resolve(),root) or not beneath(dst.resolve(),yearroot) or beneath(dst.resolve(),root):raise ValueError('Source/destination path changed or escaped permitted folders.')
+        if src.resolve()!=src or not beneath(src.resolve(),root) or not destination_valid(dst):raise ValueError('Source/destination path changed or escaped permitted folders.')
         if dst.exists():raise ValueError('Destination appeared since preview; scan again: '+str(dst))
         stat=src.stat()
         if (stat.st_size,stat.st_mtime_ns)!=(row['size'],row['mtime_ns']):raise ValueError('Source changed since preview: '+str(src))
@@ -100,7 +94,7 @@ def move(plan,journal,progress=lambda *a:None):
     with journal.open('a',encoding='utf-8') as log:
         for row in plan['rows']:
             src=Path(row['source']);dst=Path(row['destination']);dst.parent.mkdir(parents=True,exist_ok=True)
-            if not beneath(dst.parent.resolve(),yearroot) or beneath(dst.parent.resolve(),root) or dst.exists():raise ValueError('Destination changed; preview again.')
+            if not destination_valid(dst) or dst.exists():raise ValueError('Destination changed; preview again.')
             stat=src.stat()
             if not beneath(src.resolve(),root) or (stat.st_size,stat.st_mtime_ns)!=(row['size'],row['mtime_ns']):raise ValueError('Source changed; preview again.')
             event=dict(row,stage='planned');log.write(json.dumps(event)+'\n');log.flush();os.fsync(log.fileno())

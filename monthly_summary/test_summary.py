@@ -9,6 +9,10 @@ from PySide6 import QtWidgets
 from monthly_summary.app import Window
 
 class SummaryTests(unittest.TestCase):
+    def setUp(self):
+        preferences=patch('monthly_summary.summary_services.load_preferences',return_value={})
+        saving=patch('monthly_summary.summary_ui.services.save_json')
+        preferences.start();saving.start();self.addCleanup(preferences.stop);self.addCleanup(saving.stop)
     def test_order_collision_and_idempotent_rename(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);mobile=root/'phone';camera=root/'camera';mobile.mkdir();camera.mkdir()

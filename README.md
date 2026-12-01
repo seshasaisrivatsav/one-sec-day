@@ -124,4 +124,7 @@ Nine tests cover dates, priorities, timezone handling, short-video photo fallbac
 
 ## Media Toolkit desktop app
 
-The [Media Toolkit](monthly_summary/README.md) provides full-length **4K monthly summaries**, rename previews, automatic media-folder detection, GPU encoding with CPU fallback, reusable export segments, and a Dump-to-month **Media Organizer**. Utilities is a reserved tab. Launch the Windows executable at `dist/MediaToolkit/MediaToolkit.exe` after building, or use `monthly_summary/Start-Media-Toolkit.cmd` from source. See the toolkit README for setup, build instructions, progress behavior, and cache locations.
+The [Media Toolkit](monthly_summary/README.md) provides full-length **4K monthly summaries**, rename previews, automatic media-folder detection, GPU encoding with CPU fallback, reusable export segments, and a Dump-to-month **Media Organizer**. Utilities provides configurable rename and move tools. Launch the Windows executable at `dist/MediaToolkit/MediaToolkit.exe` after building, or use `monthly_summary/Start-Media-Toolkit.cmd` from source. See the toolkit README for setup, build instructions, progress behavior, and cache locations.
+
+
+Monthly Summary now includes phone/camera parent-folder inputs, export inclusion checkboxes, exact-duplicate checks, saved projects and preferences, export estimates, elapsed/remaining progress, friendly local-time captions, and completed-cache cleanup. Pause, resume, and stop remain available. See the [Monthly Summary workflow](monthly_summary/README.md#monthly-summary-review-workflow) for details.

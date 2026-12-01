@@ -40,6 +40,9 @@ def emit(message):
 
 
 def run(args, **kw):
+    # Metadata probes are console programs even when our desktop app is windowed.
+    if os.name == 'nt':
+        kw['creationflags'] = kw.get('creationflags', 0) | subprocess.CREATE_NO_WINDOW
     p = subprocess.run([str(x) for x in args], stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, **kw)
     if p.returncode:
@@ -481,7 +484,8 @@ def render_still(row, cfg, target):
             "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709,setsar=1",
             *encoding(cfg), str(target)]
     with tempfile.TemporaryFile() as error:
-        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=error)
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=error,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         try:
             for frame in photo_frames(row, cfg):
                 proc.stdin.write(frame.tobytes())

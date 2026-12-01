@@ -4,7 +4,7 @@ from datetime import datetime
 import sys,uuid
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from PySide6 import QtCore,QtWidgets,QtGui
-from monthly_summary import core
+from monthly_summary import core,job_control
 from monthly_summary.paths import runtime_dir
 
 def configure_font(app):
@@ -18,9 +18,14 @@ class Job(QtCore.QThread):
     progress=QtCore.Signal(float,float,str)
     result=QtCore.Signal(object)
     error=QtCore.Signal(str)
-    def __init__(self,fn,parent=None): super().__init__(parent);self.fn=fn
+    cancelled=QtCore.Signal(str)
+    def __init__(self,fn,parent=None): super().__init__(parent);self.fn=fn;self.control=job_control.Control()
     def run(self):
-        try:self.result.emit(self.fn(self.progress.emit))
+        def progress(*args):self.control.checkpoint();self.progress.emit(*args)
+        try:
+            with job_control.active(self.control):
+                self.control.checkpoint();result=self.fn(progress);self.control.checkpoint();self.result.emit(result)
+        except job_control.Cancelled as e:self.cancelled.emit(str(e))
         except Exception as e:self.error.emit(str(e))
 
 class Window(QtWidgets.QMainWindow):
@@ -39,6 +44,8 @@ class Window(QtWidgets.QMainWindow):
         self.month=QtWidgets.QDateEdit();self.month.setDisplayFormat('yyyy-MM');self.month.setCalendarPopup(True);self.month.setDate(QtCore.QDate.currentDate().addMonths(-1));self.month.dateChanged.connect(self.invalidate)
         self.recursive=QtWidgets.QCheckBox('Include subfolders');self.recursive.toggled.connect(self.invalidate)
         grid.addWidget(QtWidgets.QLabel('Month'),4,0);grid.addWidget(self.month,4,1);grid.addWidget(self.recursive,4,2)
+        self.modified_fallback=QtWidgets.QCheckBox('Use Date modified when capture date is missing');self.modified_fallback.toggled.connect(self.invalidate)
+        grid.addWidget(self.modified_fallback,6,0,1,3)
         detect_bar=QtWidgets.QHBoxLayout()
         auto=QtWidgets.QPushButton('Auto-detect archive month')
         auto.clicked.connect(lambda:self.detect())
@@ -62,12 +69,15 @@ class Window(QtWidgets.QMainWindow):
         self.export_button=QtWidgets.QPushButton('3. Export monthly video…');options.addWidget(self.export_button);self.export_button.clicked.connect(self.export)
         self.status=QtWidgets.QLabel('Choose folders, then scan. Scanning does not rename anything.');self.status.setWordWrap(True);layout.addWidget(self.status)
         self.progress=QtWidgets.QProgressBar();self.progress.setRange(0,1000);layout.addWidget(self.progress)
+        controls=QtWidgets.QHBoxLayout();layout.addLayout(controls)
+        self.pause_button=QtWidgets.QPushButton('Pause');self.stop_button=QtWidgets.QPushButton('Stop')
+        controls.addWidget(self.pause_button);controls.addWidget(self.stop_button);controls.addStretch()
+        self.pause_button.clicked.connect(self.toggle_pause);self.stop_button.clicked.connect(self.stop_job)
         self.log=QtWidgets.QPlainTextEdit();self.log.setReadOnly(True);self.log.setMaximumHeight(130);layout.addWidget(self.log)
         self.tabs=QtWidgets.QTabWidget()
         self.takeCentralWidget();self.tabs.addTab(root,'Monthly Summary')
-        utilities=QtWidgets.QWidget();placeholder=QtWidgets.QVBoxLayout(utilities)
-        placeholder.addWidget(QtWidgets.QLabel('Utilities — reserved for a future update. Script execution is not enabled.'));placeholder.addStretch()
-        self.tabs.addTab(utilities,'Utilities')
+        from monthly_summary.utilities_ui import Utilities
+        self.utilities=Utilities(Job,self.tabs);self.tabs.addTab(self.utilities,'Utilities')
         from monthly_summary.organizer_ui import Organizer
         self.organizer=Organizer(Job,self.tabs);self.tabs.addTab(self.organizer,'Media Organizer')
         self.setCentralWidget(self.tabs);self.tabs.setCurrentIndex(2)
@@ -79,14 +89,30 @@ class Window(QtWidgets.QMainWindow):
         self.rows=[];self.issues=[];self.table.setRowCount(0);self.update_buttons()
     def update_buttons(self):
         busy=self.job is not None
+        self.pause_button.setEnabled(busy);self.stop_button.setEnabled(busy)
+        if not busy:self.pause_button.setText('Pause')
         if hasattr(self,'tabs'):self.tabs.tabBar().setEnabled(not busy)
         self.inputs.setEnabled(not busy);self.settings.setEnabled(not busy);self.scan_button.setEnabled(not busy)
         for b in [self.rename_button,self.save_button]:b.setEnabled(not busy and bool(self.rows))
         self.export_button.setEnabled(not busy and (bool(self.rows) or any(e.text().strip() for e,_,_ in self.folders)))
     def start(self,action,fn):
         self.action=action;self.problem=False;self.job=Job(fn,self);self.update_buttons();self.progress.setRange(0,0)
-        self.job.progress.connect(self.on_progress);self.job.result.connect(self.on_result);self.job.error.connect(self.on_error);self.job.finished.connect(self.on_finished);self.job.start()
+        self.job.progress.connect(self.on_progress);self.job.result.connect(self.on_result);self.job.error.connect(self.on_error);self.job.cancelled.connect(self.on_cancelled);self.job.finished.connect(self.on_finished);self.job.start()
+    def toggle_pause(self):
+        if not self.job:return
+        try:
+            if self.job.control.paused:self.job.control.resume();self.pause_button.setText('Pause');self.status.setText('Resuming…')
+            else:self.job.control.pause();self.pause_button.setText('Resume');self.status.setText('Paused — Resume to continue, or Stop to end this job.')
+        except OSError as e:QtWidgets.QMessageBox.warning(self,'Pause unavailable',str(e))
+    def stop_job(self):
+        if self.job:
+            self.job.control.stop();self.pause_button.setEnabled(False);self.stop_button.setEnabled(False);self.status.setText('Stopping…')
+    def on_cancelled(self,text):
+        self.problem=True;self.export_after_scan=False
+        if self.action in {'scan','rename','detect'}:self.rows=[];self.table.setRowCount(0)
+        self.status.setText(text);self.log.appendPlainText(text)
     def on_progress(self,n,total,text):
+        if self.job and (self.job.control.paused or self.job.control.stopped):return
         self.status.setText(text)
         if total:self.progress.setRange(0,1000);self.progress.setValue(round(1000*n/total))
     def on_result(self,result):
@@ -130,7 +156,8 @@ class Window(QtWidgets.QMainWindow):
         sources=[dict(path=e.text().strip(),type=s,kind=k) for e,s,k in self.folders if e.text().strip()]
         if not sources:QtWidgets.QMessageBox.information(self,'Folders','Choose at least one folder.');return
         month=self.month.date().toString('yyyy-MM');recursive=self.recursive.isChecked()
-        self.rows=[];self.start('scan',lambda progress:core.scan(sources,month,recursive,progress))
+        fallback=self.modified_fallback.isChecked()
+        self.rows=[];self.start('scan',lambda progress:core.scan(sources,month,recursive,progress,modified_fallback=fallback))
     def detect_parent(self,source):
         path=QtWidgets.QFileDialog.getExistingDirectory(self,'Choose '+source+' month or year folder')
         if path:self.detect({source:path})
@@ -155,9 +182,12 @@ class Window(QtWidgets.QMainWindow):
         size=self.resolution.currentText();seconds=self.seconds.value();zoom=self.zoom.isChecked();mode=self.encoder.currentData()
         self.start('export',lambda progress:core.export(self.rows,output,size,seconds,zoom,progress,encoding_mode=mode))
     def closeEvent(self,event):
-        if self.job is not None or self.organizer.job is not None:
+        if self.job is not None or self.organizer.job is not None or self.utilities.job is not None:
             QtWidgets.QMessageBox.information(self,'Work in progress','Wait for the current operation to finish before closing.');event.ignore()
         else:event.accept()
+
+from monthly_summary.summary_ui import enhanced_window
+Window=enhanced_window(Window)
 
 if __name__=='__main__':
     app=QtWidgets.QApplication(sys.argv);app.setStyle('Fusion');configure_font(app);window=Window();window.show();sys.exit(app.exec())
