@@ -117,7 +117,7 @@ def run_ffmpeg(args,folder,duration,progress):
             if proc.poll() is None: proc.kill();proc.wait()
             raise
         finally:
-            if control:control.detach()
+            if control:control.detach(proc)
             proc.stdout.close()
 
 ENCODERS={
@@ -141,7 +141,7 @@ def caption_image(text,w,h):
 
 def choose_encoder(size,mode='auto'):
     if mode=='cpu':return 'libx264'
-    if mode!='auto':raise ValueError('Encoder mode must be auto or cpu')
+    if mode not in {'auto','auto_hdr'}:raise ValueError('Encoder mode must be auto, auto_hdr or cpu')
     w,h=SIZES[size]
     for name in ['h264_nvenc','h264_qsv']:
         try:
@@ -187,19 +187,8 @@ def export(rows,output,size='4K',photo_seconds=5,zoom=True,progress=lambda *a:No
     with export_lock(work):
         return _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode)
 
-def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode):
-    if not rows: raise ValueError('No media in this month.')
-    if not 1<=photo_seconds<=30: raise ValueError('Photo duration must be 1–30 seconds.')
-    output=Path(output).resolve()
-    if output.exists(): raise ValueError('Output already exists; choose a new filename.')
-    if output.suffix.lower()!='.mp4': raise ValueError('Choose an MP4 output filename.')
-    output.parent.mkdir(parents=True,exist_ok=True)
-    # A retry to another output is incomplete until its final file is published.
-    (work/'completed.json').unlink(missing_ok=True)
-    progress(0,len(rows)+1,'Checking GPU encoder availability…')
-    encoder=choose_encoder(size,encoding_mode)
-    progress(0,len(rows)+1,'Encoder: '+encoder)
-    reel.write_json(work/'manifest.json',dict(files=rows,size=size,photo_seconds=photo_seconds,zoom=zoom))
+def render_one(row,size,photo_seconds,zoom,progress,work,encoder,gpu_hdr=False):
+    rows=[row]
     w,h=SIZES[size];counts=[];segments=[]
     for i,row in enumerate(rows):
         unchanged(row);duration=float(row['duration']) if row['kind']=='video' else photo_seconds
@@ -222,8 +211,9 @@ def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode):
             video=f'[0:{stream["index"]}]setpts=PTS-STARTPTS,{color}fps=30,scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1'
             audio='0:a:0' if any(s.get('codec_type')=='audio' for s in info['streams']) else '2:a:0'
         else:
-            photo=reel.open_photo(row['path']);reel.ImageOps.pad(photo,(w,h),method=reel.Image.Resampling.LANCZOS,color='black').save(work/'photo.png')
-            args+=['-i','photo.png']
+            from monthly_summary.pipeline import prepared_photo
+            photo_path=prepared_photo(row,w,h,work.parent.parent)
+            args+=['-i',str(photo_path)]
             if zoom:
                 t=f'(on/{max(1,frames-1)})'
                 video=f"[0:v]scale={w*2}:{h*2},zoompan=z='1+0.04*(3*{t}*{t}-2*{t}*{t}*{t})':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d={frames}:s={w}x{h}:fps=30"
@@ -235,8 +225,21 @@ def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode):
         graph=(video+f',tpad=stop_mode=clone:stop_duration={duration},trim=end_frame={frames},setpts=N/(30*TB)[base];'+f"[base][1:v]overlay={cx}:{cy}:enable='lt(t,5)':eof_action=repeat:repeatlast=1,format=yuv420p[v];"+f'[{audio}]asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad,atrim=end={duration}[a]')
         partial_segment=work/f'{i:05}.partial.mov'
         args+=['-filter_complex',graph,'-map','[v]','-map','[a]',*ENCODERS[encoder],'-video_track_timescale','30000','-c:a','pcm_s16le','-ar','48000','-ac','2','-t',duration,partial_segment]
+        accelerated=None
+        if row['kind']=='video' and encoder=='h264_nvenc':
+            from monthly_summary.gpu_filters import candidate
+            accelerated=candidate(args,stream,w,h,video,allow_hdr=gpu_hdr)
+        gpu_done=False
+        if accelerated:
+            try:
+                run_ffmpeg(accelerated,work,duration,step)
+                if not valid_segment(partial_segment,frames,size):raise RuntimeError('GPU filter frame-count validation failed')
+                gpu_done=True
+            except RuntimeError:
+                progress(i,len(rows)+1,'GPU filters unavailable; using compatible CPU filters')
         try:
-            try:run_ffmpeg(args,work,duration,step)
+            try:
+                if not gpu_done:run_ffmpeg(args,work,duration,step)
             except RuntimeError:
                 if not hardware_decode:raise
                 progress(i,len(rows)+1,'Hardware decoding failed; retrying software decoding with GPU encoding')
@@ -250,16 +253,33 @@ def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode):
             run_ffmpeg(args,work,duration,step)
         if not valid_segment(partial_segment,frames,size):raise RuntimeError('Segment validation failed: '+row['path'])
         partial_segment.replace(target)
+    return segments[0]
+
+def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode):
+    if not rows: raise ValueError('No media in this month.')
+    if not 1<=photo_seconds<=30: raise ValueError('Photo duration must be 1–30 seconds.')
+    output=Path(output).resolve()
+    if output.exists(): raise ValueError('Output already exists; choose a new filename.')
+    if output.suffix.lower()!='.mp4': raise ValueError('Choose an MP4 output filename.')
+    output.parent.mkdir(parents=True,exist_ok=True)
+    # A retry to another output is incomplete until its final file is published.
+    (work/'completed.json').unlink(missing_ok=True)
+    progress(0,len(rows)+1,'Checking GPU encoder availability…')
+    encoder=choose_encoder(size,encoding_mode)
+    progress(0,len(rows)+1,'Encoder: '+encoder)
+    reel.write_json(work/'manifest.json',dict(files=rows,size=size,photo_seconds=photo_seconds,zoom=zoom))
+    from monthly_summary.pipeline import render_segments
+    segments,counts=render_segments(rows,output,size,photo_seconds,zoom,progress,work,encoder,gpu_hdr=encoding_mode=='auto_hdr')
     listing=work/'concat.txt';listing.write_text(''.join(f"file '{p.name}'\n" for p in segments),encoding='ascii')
     partial=work/'combined.mp4';total=sum(counts)/30
-    run_ffmpeg(['-y','-f','concat','-safe','1','-i',listing.name,'-map','0:v:0','-map','0:a:0','-c:v','copy','-video_track_timescale','30000','-c:a','aac','-b:a','192k','-movflags','+faststart',partial],work,total,lambda f:progress(len(rows)+f,len(rows)+1,'Joining and verifying monthly video'))
+    run_ffmpeg(['-y','-f','concat','-safe','1','-i',listing.name,'-map','0:v:0','-map','0:a:0','-c:v','copy','-video_track_timescale','30000','-c:a','aac','-b:a','192k','-movflags','+faststart',partial],work,total,lambda f:progress(total+f*max(1,total*.1),total+max(1,total*.1),'Joining and verifying monthly video'))
     stream=reel.video_stream(reel.probe(partial))
     if int(stream.get('nb_frames',0))!=sum(counts) or abs(float(stream['duration'])-total)>.04: raise RuntimeError('Final frame-count or duration check failed')
     if output.exists(): raise ValueError('Output appeared during export; refusing overwrite.')
     job_control.checkpoint()
     partial.rename(output)
     reel.write_json(work/'completed.json',dict(output=str(output),bytes=output.stat().st_size))
-    progress(len(rows)+1,len(rows)+1,'Complete: '+str(output))
+    progress(total+max(1,total*.1),total+max(1,total*.1),'Complete: '+str(output))
     return str(output)
 
 def cli():

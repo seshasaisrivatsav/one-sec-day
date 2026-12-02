@@ -10,6 +10,8 @@ def enhanced_window(Base):
             self.ready=False
             super().__init__()
             self.resize(1380,950);self.tabs.setCurrentIndex(0)
+            self.encoder.addItem('GPU + HDR tone mapping (experimental)','auto_hdr')
+            self.encoder.setToolTip('Auto preserves existing HDR tone mapping. Experimental GPU HDR can change brightness/color; compare a short export first.')
             root=self.tabs.widget(0);layout=root.layout()
             self.setStyleSheet('''QMainWindow,QTabWidget::pane {background:#141c28;color:#e6edf7;}
                 QWidget {font-size:13px;background:#141c28;color:#e6edf7;} QLabel,QGroupBox,QCheckBox {color:#e6edf7;}
@@ -157,10 +159,13 @@ def enhanced_window(Base):
             self.refresh_estimate()
 
         def start(self,action,fn):
-            self.elapsed=0;self.fraction=0;self.reused=set();self.last_tick=time.monotonic();super().start(action,fn);self.timer.start()
+            self.elapsed=0;self.fraction=0;self.cached_fraction=0;self.reused=set();self.last_tick=time.monotonic();super().start(action,fn);self.timer.start()
 
         def on_progress(self,n,total,text):
-            super().on_progress(n,total,text);self.fraction=n/total if total else 0
+            super().on_progress(n,total,text)
+            fraction=n/total if total else 0
+            if text.startswith('Reusing verified segment'):self.cached_fraction+=max(0,fraction-self.fraction)
+            self.fraction=fraction
             match=re.search(r'Reusing verified segment (\d+)',text)
             if match:self.reused.add(match.group(1))
 
@@ -168,7 +173,8 @@ def enhanced_window(Base):
             now=time.monotonic()
             if self.job and not self.job.control.paused:self.elapsed+=now-self.last_tick
             self.last_tick=now
-            remaining=services.duration(self.elapsed*(1-self.fraction)/self.fraction) if self.elapsed>5 and .03<self.fraction<1 else 'Estimating…'
+            rendered=self.fraction-getattr(self,'cached_fraction',0)
+            remaining=services.duration(self.elapsed*(1-self.fraction)/rendered) if self.elapsed>5 and rendered>.03 and self.fraction<1 else ('0:00:00' if self.fraction>=1 else 'Estimating…')
             self.metrics.setText(f'Active time {services.duration(self.elapsed)} · Approx. remaining {remaining} · {len(self.reused)} segments reused')
 
         def on_finished(self):self.tick();self.timer.stop();super().on_finished()

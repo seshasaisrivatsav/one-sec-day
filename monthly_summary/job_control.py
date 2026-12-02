@@ -4,13 +4,13 @@ from contextlib import contextmanager
 _local=threading.local()
 class Cancelled(Exception):pass
 class Control:
-    def __init__(self):self.condition=threading.Condition();self.paused=False;self.stopped=False;self.process=None
+    def __init__(self):self.condition=threading.Condition();self.paused=False;self.stopped=False;self.process=None;self.processes=set()
     def checkpoint(self):
         with self.condition:
             while self.paused and not self.stopped:self.condition.wait()
             if self.stopped:raise Cancelled('Stopped by user. Completed segments are retained for retry.')
-    def _suspend(self,resume=False):
-        p=self.process
+    def _suspend(self,resume=False,p=None):
+        p=p or self.process
         if p is None or p.poll() is not None:return
         if os.name=='nt':
             fn=getattr(ctypes.WinDLL('ntdll'),'NtResumeProcess' if resume else 'NtSuspendProcess')
@@ -19,22 +19,33 @@ class Control:
         else:os.kill(p.pid,signal.SIGCONT if resume else signal.SIGSTOP)
     def pause(self):
         with self.condition:
-            if not self.stopped and not self.paused:self._suspend();self.paused=True
+            if not self.stopped and not self.paused:
+                suspended=[]
+                try:
+                    for p in list(self.processes):self._suspend(p=p);suspended.append(p)
+                except OSError:
+                    for p in suspended:self._suspend(True,p)
+                    raise
+                self.paused=True
     def resume(self):
         with self.condition:
-            if self.paused:self._suspend(True);self.paused=False;self.condition.notify_all()
+            if self.paused:
+                for p in list(self.processes):self._suspend(True,p)
+                self.paused=False;self.condition.notify_all()
     def stop(self):
         with self.condition:
             self.stopped=True;self.paused=False
-            if self.process is not None and self.process.poll() is None:self.process.kill()
+            for p in list(self.processes):
+                if p.poll() is None:p.kill()
             self.condition.notify_all()
     def attach(self,p):
         with self.condition:
-            self.process=p
+            self.process=p;self.processes.add(p)
             if self.stopped:p.kill()
-            elif self.paused:self._suspend()
-    def detach(self):
-        with self.condition:self.process=None
+            elif self.paused:self._suspend(p=p)
+    def detach(self,p=None):
+        with self.condition:
+            self.processes.discard(p or self.process);self.process=next(iter(self.processes),None)
 @contextmanager
 def active(control):
     _local.control=control

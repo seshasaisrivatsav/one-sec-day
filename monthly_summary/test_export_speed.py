@@ -26,7 +26,10 @@ class ExportSpeedTests(unittest.TestCase):
                 return real(args,*rest)
             with patch.dict(core.SIZES,{'small':(320,180)}),patch.object(core,'choose_encoder',return_value='h264_nvenc'),patch.object(core,'run_ffmpeg',side_effect=render):
                 core.export(rows,root/'out.mp4','small',1,False)
-            self.assertIn('-hwaccel',calls[0]);self.assertNotIn('-hwaccel',calls[1]);self.assertIn('h264_nvenc',calls[1]);self.assertIn('libx264',calls[2])
+            self.assertIn('-hwaccel',calls[0])
+            software_gpu=next(i for i,a in enumerate(calls) if '-hwaccel' not in a and 'h264_nvenc' in a)
+            cpu=next(i for i,a in enumerate(calls) if 'libx264' in a)
+            self.assertLess(software_gpu,cpu)
             self.assertEqual(core.reel.video_stream(core.reel.probe(root/'out.mp4'))['nb_frames'],'30')
     def test_probe_falls_back(self):
         with patch.object(core.reel,'run',side_effect=RuntimeError('no GPU')) as run:
