@@ -31,7 +31,8 @@ class SummaryTests(unittest.TestCase):
             root=Path(tmp)
             for name in ['unknown.jpg','2026-06-01_12-00-00.jpg','2026-07-01_12-00-00.jpg']:core.reel.Image.new('RGB',(30,30)).save(root/name)
             rows,issues=core.scan([dict(path=tmp,type='mobile',kind='photo')],'2026-07')
-            self.assertEqual(len(rows),1);self.assertEqual(len(issues),1)
+            self.assertEqual(len(rows),1);self.assertEqual(len(issues),2)
+            self.assertTrue(any(r['path']=='Month filter' for r in issues))
     def test_changed_source_and_collision_do_not_overwrite(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/'old.jpg';p.write_bytes(b'first');stat=p.stat()

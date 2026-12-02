@@ -11,7 +11,7 @@ import daily_reel as reel
 from capture_timezones import apply_profile
 SIZES={'1080p':(1920,1080),'2K':(2560,1440),'4K':(3840,2160)}
 
-def scan(sources,month,recursive=False,progress=lambda *a:None,timezone_override=None,modified_fallback=False,allow_unreadable_fallback=False):
+def scan(sources,month,recursive=False,progress=lambda *a:None,timezone_override=None,modified_fallback=False,allow_unreadable_fallback=False,filename_dates=False,ordering='videos_first'):
     if month: datetime.strptime(month,'%Y-%m')
     files=[];seen=set()
     for source in sources:
@@ -28,10 +28,11 @@ def scan(sources,month,recursive=False,progress=lambda *a:None,timezone_override
         for folder,dirs,names in os.walk(root,onerror=error):
             dirs[:]=sorted(d for d in dirs if not d.startswith('.')) if recursive else []
             for name in sorted(names):
+                if name.startswith('._'):continue # AppleDouble metadata is not a media file.
                 path=Path(folder)/name;key=str(path.resolve()).casefold()
                 if path.suffix.lower() not in extensions or key in seen: continue
                 seen.add(key);files.append((path,source))
-    rows=[];issues=[]
+    rows=[];issues=[];excluded=0;found_months=set()
     for i,(path,source) in enumerate(files):
         progress(i,len(files),'Reading '+path.name)
         try:
@@ -54,9 +55,15 @@ def scan(sources,month,recursive=False,progress=lambda *a:None,timezone_override
                     warnings=f'{kind.title()} / device unknown. UNREADABLE / UNVERIFIED MEDIA — DATE MODIFIED FALLBACK ({zone.key}). Renaming only; file contents are not repaired. Metadata error: {error}')
             if detected=='unknown' and record.get('date_source')=='container creation_time':
                 raise ValueError('Phone/camera unknown: container clock may be UTC or camera local. Select a phone/camera utility to specify the source.')
+            if filename_dates and re.fullmatch(r'\d{4}-\d{2}-\d{2}[_-]\d{2}-\d{2}-\d{2}(?:_\d+)?',path.stem):
+                stamp=datetime.strptime(path.stem[:19],'%Y-%m-%d_%H-%M-%S' if path.stem[10]=='_' else '%Y-%m-%d-%H-%M-%S')
+                original=reel.parse_time(record['capture_local'])
+                if original and original.replace(tzinfo=None)==stamp:stamp=stamp.replace(tzinfo=original.tzinfo)
+                record.update(capture_local=stamp.isoformat(),day=stamp.date().isoformat(),date_source='timestamp filename')
             captured=reel.parse_time(record['capture_local'])
             if not captured: raise ValueError('No trustworthy capture date; filesystem dates are not used.')
-            if month and captured.strftime('%Y-%m')!=month: continue
+            found_months.add(captured.strftime('%Y-%m'))
+            if month and captured.strftime('%Y-%m')!=month:excluded+=1;continue
             stamp=captured.strftime('%Y-%m-%d_%H-%M-%S');stat=path.stat()
             name=path.name if re.fullmatch(re.escape(stamp)+r'(?:_\d+)?',path.stem) else stamp+path.suffix.lower()
             record.update(proposed_name=name,size=stat.st_size,mtime_ns=stat.st_mtime_ns);rows.append(record)
@@ -67,7 +74,8 @@ def scan(sources,month,recursive=False,progress=lambda *a:None,timezone_override
         while candidate!=p and (candidate.exists() or str(candidate).casefold() in reserved):
             candidate=p.with_name(f'{base}_{counter}{p.suffix.lower()}');counter+=1
         row['proposed_name']=candidate.name;reserved.add(str(candidate).casefold())
-    rows.sort(key=lambda x:(x['kind']!='video',x['proposed_name'],x['source'],x['path']))
+    rows.sort(key=lambda x:((x['kind']!='video') if ordering=='videos_first' else False,Path(x['path']).name.casefold() if filename_dates else x['proposed_name'],x['source'],x['path']))
+    if excluded:issues.append(dict(path='Month filter',reason=f'{excluded} media excluded by {month}; found months: '+', '.join(sorted(found_months))))
     progress(len(files),len(files),f'Ready: {len(rows)} media; {len(issues)} issues')
     return rows,issues
 

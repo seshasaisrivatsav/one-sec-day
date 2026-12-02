@@ -35,7 +35,14 @@ def enhanced_window(Base):
             self.advanced=QtWidgets.QCheckBox('Use individual photo / video folders');self.advanced.toggled.connect(self.inputs.setVisible);self.advanced.toggled.connect(self.invalidate)
             grid.addWidget(self.advanced,2,0,1,2)
             # Month remains visible in either folder mode.
-            self.inputs.layout().removeWidget(self.month);grid.addWidget(self.month,2,2)
+            self.inputs.layout().removeWidget(self.month)
+            datebar=QtWidgets.QHBoxLayout()
+            self.filter_month=QtWidgets.QCheckBox('Filter to month');datebar.addWidget(self.filter_month);datebar.addWidget(self.month)
+            self.month.setEnabled(False);self.filter_month.toggled.connect(self.month.setEnabled);self.filter_month.toggled.connect(self.invalidate)
+            self.ordering=QtWidgets.QComboBox();self.ordering.addItem('All media by filename date','chronological');self.ordering.addItem('Videos first, then photos','videos_first')
+            self.ordering.currentIndexChanged.connect(self.invalidate);datebar.addWidget(self.ordering);datebar.addStretch()
+            grid.addLayout(datebar,3,0,1,3)
+            self.source_hint=QtWidgets.QLabel('All media in the selected folders and their subfolders. Month filtering is optional.');self.source_hint.setWordWrap(True);grid.addWidget(self.source_hint,4,0,1,3)
             self.source_panel=sources;layout.insertWidget(2,sources)
             project_bar=QtWidgets.QHBoxLayout();layout.insertLayout(2,project_bar)
             self.open_project_button=QtWidgets.QPushButton('Open project…');self.save_project_button=QtWidgets.QPushButton('Save project…')
@@ -61,15 +68,19 @@ def enhanced_window(Base):
             self.preferences_timer=QtCore.QTimer(self);self.preferences_timer.setSingleShot(True);self.preferences_timer.timeout.connect(self.save_preferences)
             for e,_,_ in self.folders:e.textChanged.connect(self.changed)
             for e in self.parents.values():e.textChanged.connect(self.changed)
-            for signal in [self.month.dateChanged,self.recursive.toggled,self.modified_fallback.toggled,self.advanced.toggled,self.resolution.currentTextChanged,self.seconds.valueChanged,self.zoom.toggled,self.encoder.currentIndexChanged,self.output_dir.textChanged]:signal.connect(self.changed)
+            for signal in [self.month.dateChanged,self.filter_month.toggled,self.ordering.currentIndexChanged,self.recursive.toggled,self.modified_fallback.toggled,self.advanced.toggled,self.resolution.currentTextChanged,self.seconds.valueChanged,self.zoom.toggled,self.encoder.currentIndexChanged,self.output_dir.textChanged]:signal.connect(self.changed)
             try:self.restore_settings(services.load_preferences())
             except (ValueError,TypeError,AttributeError):self.log.appendPlainText('Some saved settings were invalid; using defaults.')
             self.ready=True;self.update_buttons();self.refresh_estimate()
+            # Preserve access to every control on smaller screens and high DPI displays.
+            scroll=QtWidgets.QScrollArea();scroll.setWidgetResizable(True);self.tabs.removeTab(0);scroll.setWidget(root);self.tabs.insertTab(0,scroll,'Monthly Summary');self.tabs.setCurrentIndex(0)
 
         def settings_data(self):
-            return dict(parents={k:e.text() for k,e in self.parents.items()},folders=[e.text() for e,_,_ in self.folders],advanced=self.advanced.isChecked(),month=self.month.date().toString('yyyy-MM'),recursive=self.recursive.isChecked(),fallback=self.modified_fallback.isChecked(),resolution=self.resolution.currentText(),seconds=self.seconds.value(),zoom=self.zoom.isChecked(),encoder=self.encoder.currentData(),output_dir=self.output_dir.text())
+            return dict(parents={k:e.text() for k,e in self.parents.items()},folders=[e.text() for e,_,_ in self.folders],advanced=self.advanced.isChecked(),month=self.month.date().toString('yyyy-MM'),filter_month=self.filter_month.isChecked(),ordering=self.ordering.currentData(),recursive=self.recursive.isChecked(),fallback=self.modified_fallback.isChecked(),resolution=self.resolution.currentText(),seconds=self.seconds.value(),zoom=self.zoom.isChecked(),encoder=self.encoder.currentData(),output_dir=self.output_dir.text())
 
         def restore_settings(self,data):
+            self.filter_month.setChecked(bool(data.get('filter_month',False)))
+            self.ordering.setCurrentIndex(max(0,self.ordering.findData(data.get('ordering','chronological'))))
             for k,e in self.parents.items():e.setText(str(data.get('parents',{}).get(k,'')))
             for (e,_,_),value in zip(self.folders,data.get('folders',[])):e.setText(str(value))
             date=QtCore.QDate.fromString(str(data.get('month',''))+'-01','yyyy-MM-dd')
@@ -97,11 +108,10 @@ def enhanced_window(Base):
             self.export_button.setEnabled(not busy and (bool(services.selected(self.rows)) or (not self.rows and (any(e.text().strip() for e in self.parents.values()) or any(e.text().strip() for e,_,_ in self.folders)))))
 
         def scan(self):
-            if self.advanced.isChecked():return super().scan()
-            sources=[dict(path=e.text().strip(),type=k,kind='auto') for k,e in self.parents.items() if e.text().strip()]
+            sources=([dict(path=e.text().strip(),type=s,kind=k) for e,s,k in self.folders if e.text().strip()] if self.advanced.isChecked() else [dict(path=e.text().strip(),type=k,kind='auto') for k,e in self.parents.items() if e.text().strip()])
             if not sources:QtWidgets.QMessageBox.information(self,'Choose sources','Choose at least one phone or camera folder.');self.export_after_scan=False;return
-            month=self.month.date().toString('yyyy-MM');fallback=self.modified_fallback.isChecked()
-            self.rows=[];self.populate();self.start('scan',lambda p:core.scan(sources,month,True,p,modified_fallback=fallback))
+            month=self.month.date().toString('yyyy-MM') if self.filter_month.isChecked() else '';fallback=self.modified_fallback.isChecked();ordering=self.ordering.currentData()
+            self.rows=[];self.populate();self.start('scan',lambda p:core.scan(sources,month,True,p,modified_fallback=fallback,filename_dates=True,ordering=ordering))
 
         def populate(self):
             self.table.blockSignals(True);self.table.setRowCount(len(self.rows))
@@ -142,6 +152,8 @@ def enhanced_window(Base):
             else:
                 super().on_result(result)
                 if self.action=='detect':self.advanced.setChecked(True)
+                if self.action=='scan':
+                    self.status.setText(f'{len(self.rows)} media loaded from combined folders; {len(self.issues)} scan notes. Export uses the displayed order.')
             self.refresh_estimate()
 
         def start(self,action,fn):
@@ -191,7 +203,9 @@ def enhanced_window(Base):
             if not self.rows:self.export_after_scan=True;self.scan();return
             rows=services.render_rows(self.rows)
             if not rows:return
-            default=str(Path(self.output_dir.text())/(self.month.date().toString('yyyy_MM')+'_summary.mp4'))
+            months={r['capture_local'][:7] for r in rows}
+            stem=next(iter(months)).replace('-','_') if len(months)==1 else 'combined'
+            default=str(Path(self.output_dir.text())/(stem+'_summary.mp4'))
             output,_=QtWidgets.QFileDialog.getSaveFileName(self,'Export monthly summary',default,'MP4 (*.mp4)')
             if not output:return
             self.output_dir.setText(str(Path(output).parent));self.save_preferences()

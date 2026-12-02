@@ -6,12 +6,12 @@ A Windows desktop toolkit with three tabs: Monthly Summary, Utilities, and Media
 
 Double-click `Start-Media-Toolkit.cmd` (the older `Start-Monthly-Summary.cmd` also works) in this folder. It uses the repository's existing Python environment, PySide6, Pillow/HEIF support, FFmpeg and FFprobe. If setting up a fresh checkout, run the root `Setup.cmd`, then install `editor/requirements.txt` into `.venv`.
 
-1. Choose any combination of phone videos, camera videos, phone photos and camera photos. Each input accepts one folder. Enable **Include subfolders** when needed.
-2. Select the month and click **Scan / preview names**. Nothing is renamed during scanning. The table shows the actual export order and proposed names; warnings and unreadable/undated files appear below it. Media outside the selected month are excluded.
+1. Choose a phone folder and/or camera folder. Their photo and video subfolders are scanned recursively. Individual photo/video folder inputs remain available.
+2. Click **Scan media**. All media in the selected folders is included by default; optionally enable **Filter to month**. The table shows actual export order and proposed names; warnings and unreadable/undated files appear below it.
 3. Click **Rename listed files** to apply the preview. This intentionally changes source filenames. Original content and metadata remain untouched. Rename journals are saved under the repository's `runtime/monthly-summary/` folder. A partial failure stops renaming; scan again before continuing.
 4. Click **Export monthly video**, then choose the destination. Existing output files are never overwritten. You may export without renaming: the same capture-date ordering is used.
 
-Export defaults: **3840 x 2160 (4K), 30 fps**, full-length videos with original audio, then five-second photos with a gentle zoom. Photo duration, zoom and resolution can be changed. Camera and phone videos are interleaved chronologically; photos are separately interleaved and appended after ALL videos. No clip scoring, screen-recording exclusion, shutter trimming or one-second selections are performed.
+Export defaults: **3840 x 2160 (4K), 30 fps**, full-length videos with original audio and five-second photos with a gentle zoom. Photo duration, zoom and resolution can be changed. By default, phone/camera photos and videos are interleaved in one alphabetical timestamp-filename list. Select **Videos first, then photos** to use the previous ordering. No clip scoring, screen-recording exclusion, shutter trimming or one-second selections are performed.
 
 Capture timestamp is shown at the bottom for the first five seconds of EACH item, including photos longer than five seconds. Shorter items show it throughout. Silent videos and photos receive silence. Aspect ratio is preserved with black padding. Photo zoom may crop a small amount at the edges. HDR video is tone-mapped to SDR; unsupported wide-gamut tagging produces an error rather than silently incorrect colors.
 
@@ -32,7 +32,7 @@ Preview in PowerShell:
 .\phone_video_rename.ps1 -Folder 'G:\path\to\videos' -Month '2026-07'
 ```
 
-Add `-Apply` to rename, and optionally `-Recurse` to include subfolders. Omit `-Month` to process all dated media in the supplied folder. The UI always filters by its selected month.
+Add `-Apply` to rename, and optionally `-Recurse` to include subfolders. Omit `-Month` to process all dated media in the supplied folder. The UI filters by month only when **Filter to month** is checked.
 
 The metadata engine uses FFprobe for videos and Pillow/EXIF for photos, replacing the original hard-coded ExifTool locations. It preserves explicit capture offsets and camera-local timestamps. UTC-only mobile timestamps use the repository's private `configs/travel-timezones.local.json` when available, otherwise America/Chicago with daylight saving. Existing timestamp filenames are a fallback when capture metadata is absent. File creation/modified dates are NOT treated as capture dates. Unknown dates are reported and skipped. Camera clocks must have been set correctly at capture.
 
@@ -149,10 +149,10 @@ Recognizable phone/camera and Photos/Videos folder mismatches are rejected with 
 
 ## Monthly Summary review workflow
 
-1. Select a phone month folder and/or camera month folder. Photos and videos in their subfolders are read together. **Use individual photo / video folders** reveals the original four-input workflow and archive detection. Choose the month before scanning. A year parent also works, but reading all its media takes longer.
+1. Select a phone month folder and/or camera month folder. Photos and videos in their subfolders are read together. **Use individual photo / video folders** reveals the original four-input workflow and archive detection. Month filtering is optional and disabled by default. A year parent also works, but reading all its media takes longer.
 2. Scan, then review the **Use** checkboxes. Search filters the visible list only; unchecked items are excluded from export and **Save file list**. Rename is optional and still applies to all scanned files, regardless of export checkboxes.
 3. **Find exact duplicates** hashes same-size files locally (no upload). It flags byte-identical copies but does not delete or automatically exclude them. Screenshot/screen-recording flags are filename or available metadata hints, not visual AI detection. **Exclude flagged** is optional; review the results.
-4. Export at 4K / 30 fps by default. All included videos play in capture order, then included photos. Estimates show selected counts, duration, content-dependent output-size range, approximate working-space needs, and available space. These are estimates, not hard limits. Existing final files are not overwritten.
+4. Export at 4K / 30 fps by default. Included media plays in the displayed filename order; the videos-first ordering is optional. Estimates show selected counts, duration, content-dependent output-size range, approximate working-space needs, and available space. These are estimates, not hard limits. Existing final files are not overwritten.
 
 Folders, month, photo duration, output folder and export settings are remembered locally. **Save project** stores settings, exact scanned records and inclusion choices in JSON. **Open project** restores them without renaming or scanning again. Keep the original media available; export verifies recorded file size and modification time and asks you to rescan changed sources. A project contains local file paths, not copies of your media.
 
@@ -161,3 +161,12 @@ Progress includes the current file, active elapsed time (excluding pauses), appr
 Captions show friendly local capture time, such as `Oct 1, 2026 · 11:17 AM CDT`, for the first five seconds (or the whole item if shorter). Explicit source offsets are preserved. Unknown local zones are labeled `local time`; an offset that cannot be matched safely to the configured timezone is shown as `UTC±HH:MM`.
 
 **Clear completed cache** shows the size eligible for cleanup and asks before removing it. It removes only this version's marked completed render caches beside the selected output folder. Exported MP4s, interrupted caches, and older unmarked caches are preserved. Caches are not automatically deleted on exit. Preferences are in `runtime/monthly-summary/preferences.json` for source runs, or `%LOCALAPPDATA%/MediaToolkit/runtime/monthly-summary/preferences.json` in the executable. Source and packaged preferences are independent.
+
+## Combined-folder scan fix
+
+Monthly Summary now defaults to **all media in the selected folders**, recursively, with **All media by filename date** ordering. Phone and camera photos/videos are interleaved in one alphabetical filename list. Canonical `YYYY-MM-DD_HH-MM-SS` names supply the capture date; other filenames retain metadata dates. You can still choose **Videos first, then photos** explicitly.
+
+**Filter to month** is optional and off by default, including when loading preferences created by older builds. Its labeled control is beside the ordering selector. When enabled, skipped dates are reported in the scan notes instead of silently disappearing. The export filename derives from the actual media month, or `combined_summary.mp4` for multiple months. The page scrolls on smaller screens so controls remain reachable.
+
+AppleDouble files beginning `._` are ignored. Unreadable/empty media files are listed separately and do not prevent the remaining valid files from exporting. Scanning is not a full decode integrity test; a damaged stream can still fail later during rendering.
+

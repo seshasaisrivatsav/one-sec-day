@@ -34,7 +34,7 @@ class Window(QtWidgets.QMainWindow):
         self.rows=[];self.issues=[];self.job=None;self.action='';self.problem=False;self.export_after_scan=False
         root=QtWidgets.QWidget();self.setCentralWidget(root);layout=QtWidgets.QVBoxLayout(root)
         title=QtWidgets.QLabel('MONTHLY SUMMARY');title.setStyleSheet('font-size:24px;font-weight:bold');layout.addWidget(title)
-        layout.addWidget(QtWidgets.QLabel('All videos in capture order, followed by all photos in capture order. Original video audio is retained.'))
+        layout.addWidget(QtWidgets.QLabel('Combine phone and camera media by timestamp filename. Original video audio is retained.'))
         self.inputs=QtWidgets.QGroupBox('Choose folders — any input may be left empty');grid=QtWidgets.QGridLayout(self.inputs);layout.addWidget(self.inputs)
         self.folders=[]
         for i,(label,source,kind) in enumerate([('Phone videos','mobile','video'),('Camera videos','camera','video'),('Phone photos','mobile','photo'),('Camera photos','camera','photo')]):
@@ -144,7 +144,7 @@ class Window(QtWidgets.QMainWindow):
             self.export_after_scan=False
             if not self.problem and self.rows:QtCore.QTimer.singleShot(0,self.export)
             elif not self.problem:
-                self.status.setText('No dated media matched the selected month. Check the month, folders, Include subfolders, and issues below.')
+                self.status.setText('No media to export. Check the scan details below for excluded dates or unreadable files.')
                 QtWidgets.QMessageBox.information(self,'No media to export',self.status.text())
     def populate(self):
         self.table.setRowCount(len(self.rows))
