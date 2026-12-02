@@ -126,6 +126,19 @@ ENCODERS={
     'libx264':['-c:v','libx264','-preset','veryfast','-crf','18','-profile:v','high','-threads','2'],
 }
 
+def render_threads():
+    # Bound CPU use while allowing filters/decoding to feed the hardware encoder.
+    return min(8,max(2,(os.cpu_count() or 4)//2))
+
+def caption_image(text,w,h):
+    layer=reel.caption_layer(text,w,h)
+    box=layer.getbbox()
+    if not box:return layer,0,0
+    # Even origins preserve chroma alignment relative to the full-frame overlay.
+    x,y=box[0]//2*2,box[1]//2*2
+    right=min(w,(box[2]+1)//2*2);bottom=min(h,(box[3]+1)//2*2)
+    return layer.crop((x,y,right,bottom)),x,y
+
 def choose_encoder(size,mode='auto'):
     if mode=='cpu':return 'libx264'
     if mode!='auto':raise ValueError('Encoder mode must be auto or cpu')
@@ -197,12 +210,14 @@ def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode):
             progress(i+1,len(rows)+1,f'Reusing verified segment {i+1}/{len(rows)}: {Path(row["path"]).name}')
             continue
         from monthly_summary.summary_services import timestamp
-        step(0);reel.caption_layer(timestamp(row['capture_local']),w,h).save(work/'caption.png')
-        args=['-y','-filter_complex_threads','1','-threads','2'];color=''
+        step(0);caption,cx,cy=caption_image(timestamp(row['capture_local']),w,h);caption.save(work/'caption.png')
+        args=['-y','-filter_complex_threads',str(render_threads()),'-threads',str(render_threads())];color='';hardware_decode=False
         if row['kind']=='video':
             info=reel.probe(row['path']);stream=reel.video_stream(info);transfer=stream.get('color_transfer')
             if transfer in {'smpte2084','arib-std-b67'}: color='zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=limited,'
             elif stream.get('color_primaries')=='bt2020': raise ValueError('Export an SDR copy of this wide-gamut clip: '+row['path'])
+            hardware_decode=(encoder=='h264_nvenc' and stream.get('codec_name') in {'h264','hevc','av1','vp9'} and stream.get('pix_fmt') in {'yuv420p','yuv420p10le','nv12','p010le'})
+            if hardware_decode:args+=['-hwaccel','cuda']
             args+=['-i',row['path']]
             video=f'[0:{stream["index"]}]setpts=PTS-STARTPTS,{color}fps=30,scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1'
             audio='0:a:0' if any(s.get('codec_type')=='audio' for s in info['streams']) else '2:a:0'
@@ -214,12 +229,19 @@ def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode):
                 video=f"[0:v]scale={w*2}:{h*2},zoompan=z='1+0.04*(3*{t}*{t}-2*{t}*{t}*{t})':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d={frames}:s={w}x{h}:fps=30"
             else: video='[0:v]fps=30,setpts=PTS-STARTPTS,setsar=1'
             audio='2:a:0'
-        args+=['-loop','1','-framerate','30','-i','caption.png']
+        # Decode the static caption once; overlay repeats its last frame.
+        args+=['-i','caption.png']
         if audio=='2:a:0': args+=['-f','lavfi','-i','anullsrc=r=48000:cl=stereo']
-        graph=(video+f',tpad=stop_mode=clone:stop_duration={duration},trim=end_frame={frames},setpts=N/(30*TB)[base];'+"[base][1:v]overlay=0:0:enable='lt(t,5)':shortest=1,format=yuv420p[v];"+f'[{audio}]asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad,atrim=end={duration}[a]')
+        graph=(video+f',tpad=stop_mode=clone:stop_duration={duration},trim=end_frame={frames},setpts=N/(30*TB)[base];'+f"[base][1:v]overlay={cx}:{cy}:enable='lt(t,5)':eof_action=repeat:repeatlast=1,format=yuv420p[v];"+f'[{audio}]asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad,atrim=end={duration}[a]')
         partial_segment=work/f'{i:05}.partial.mov'
         args+=['-filter_complex',graph,'-map','[v]','-map','[a]',*ENCODERS[encoder],'-video_track_timescale','30000','-c:a','pcm_s16le','-ar','48000','-ac','2','-t',duration,partial_segment]
-        try:run_ffmpeg(args,work,duration,step)
+        try:
+            try:run_ffmpeg(args,work,duration,step)
+            except RuntimeError:
+                if not hardware_decode:raise
+                progress(i,len(rows)+1,'Hardware decoding failed; retrying software decoding with GPU encoding')
+                pos=args.index('-hwaccel');del args[pos:pos+2]
+                run_ffmpeg(args,work,duration,step)
         except RuntimeError:
             if encoder=='libx264':raise
             progress(i,len(rows)+1,'GPU encoding failed; retrying this segment on CPU')

@@ -4,6 +4,30 @@ from unittest.mock import patch
 from monthly_summary import core
 
 class ExportSpeedTests(unittest.TestCase):
+    def test_cropped_caption_reconstructs_original(self):
+        from PIL import ImageChops
+        original=core.reel.caption_layer('Oct 1, 2026 · 11:17 AM CDT',1920,1080)
+        cropped,x,y=core.caption_image('Oct 1, 2026 · 11:17 AM CDT',1920,1080)
+        restored=core.reel.Image.new('RGBA',original.size);restored.paste(cropped,(x,y))
+        self.assertIsNone(ImageChops.difference(original,restored).getbbox())
+        self.assertLess(cropped.width*cropped.height,1920*1080//4)
+        self.assertEqual((x%2,y%2),(0,0))
+
+    def test_decoder_failure_keeps_gpu_encoder_before_cpu_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);video=root/'2026-09-01_12-00-00.mp4'
+            core.reel.run([core.reel.tool('ffmpeg'),'-v','error','-f','lavfi','-i','color=s=320x180:r=30','-t','1','-c:v','libx264','-pix_fmt','yuv420p',str(video)])
+            rows,_=core.scan([dict(path=tmp,type='camera',kind='video')],'2026-09')
+            calls=[];real=core.run_ffmpeg
+            def render(args,*rest):
+                calls.append(list(args))
+                if '-hwaccel' in args:raise RuntimeError('Simulated unsupported decoder')
+                if 'h264_nvenc' in args:raise RuntimeError('Simulated unavailable encoder')
+                return real(args,*rest)
+            with patch.dict(core.SIZES,{'small':(320,180)}),patch.object(core,'choose_encoder',return_value='h264_nvenc'),patch.object(core,'run_ffmpeg',side_effect=render):
+                core.export(rows,root/'out.mp4','small',1,False)
+            self.assertIn('-hwaccel',calls[0]);self.assertNotIn('-hwaccel',calls[1]);self.assertIn('h264_nvenc',calls[1]);self.assertIn('libx264',calls[2])
+            self.assertEqual(core.reel.video_stream(core.reel.probe(root/'out.mp4'))['nb_frames'],'30')
     def test_probe_falls_back(self):
         with patch.object(core.reel,'run',side_effect=RuntimeError('no GPU')) as run:
             self.assertEqual(core.choose_encoder('4K'),'libx264');self.assertEqual(run.call_count,2)

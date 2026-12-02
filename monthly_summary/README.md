@@ -170,3 +170,13 @@ Monthly Summary now defaults to **all media in the selected folders**, recursive
 
 AppleDouble files beginning `._` are ignored. Unreadable/empty media files are listed separately and do not prevent the remaining valid files from exporting. Scanning is not a full decode integrity test; a damaged stream can still fail later during rendering.
 
+
+## Faster rendering
+
+Auto GPU mode now attempts NVIDIA hardware decoding for supported H.264, HEVC, AV1 and VP9 inputs when NVENC is selected. CPU filters use a bounded 2–8 threads. The timestamp image is cropped to its visible bounds, decoded once, and held by the overlay filter instead of repeatedly decoding a full-frame PNG. Caption position, five-second visibility, resolution, frame rate, zoom and NVENC quality settings are preserved.
+
+If hardware decoding fails, the same clip is retried with software decoding and GPU encoding before trying CPU encoding. CPU-only mode stays available. The existing render-cache version remains compatible, so completed segments are reusable. GPU encoding does not mean all filters are on the GPU: zoom, padding, overlays and HDR tone mapping still use CPU processing.
+
+A local 4K sample improved from 10.7 to 5.1 seconds for an eight-second video and from 3.5 to 2.6 seconds for a one-second photo. These are single-run timings during another export, not a guaranteed whole-project speedup. The video outputs had identical frame counts and 30 fps, with SSIM 0.999983 in this sample.
+
+To build alongside a running app without replacing its files, pass `--dist-dir dist/performance` to `build_exe.py`. The resulting executable is `dist/performance/MediaToolkit/MediaToolkit.exe`. A currently running export continues using its original executable until it finishes; improvements apply when launching the new build.
