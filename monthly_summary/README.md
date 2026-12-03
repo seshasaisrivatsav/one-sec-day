@@ -160,7 +160,7 @@ Progress includes the current file, active elapsed time (excluding pauses), appr
 
 Captions show friendly local capture time, such as `Oct 1, 2026 · 11:17 AM CDT`, for the first five seconds (or the whole item if shorter). Explicit source offsets are preserved. Unknown local zones are labeled `local time`; an offset that cannot be matched safely to the configured timezone is shown as `UTC±HH:MM`.
 
-**Clear completed cache** shows the size eligible for cleanup and asks before removing it. It removes only this version's marked completed render caches beside the selected output folder. Exported MP4s, interrupted caches, and older unmarked caches are preserved. Caches are not automatically deleted on exit. Preferences are in `runtime/monthly-summary/preferences.json` for source runs, or `%LOCALAPPDATA%/MediaToolkit/runtime/monthly-summary/preferences.json` in the executable. Source and packaged preferences are independent.
+**Clear completed cache** shows the size eligible for cleanup and asks before removing it. It removes only this version's marked completed render caches beside the selected output folder. Exported MP4s, interrupted caches, and older unmarked caches are preserved. Completed export caches are now automatically deleted after successful publication; interrupted caches remain for recovery. Preferences are in `runtime/monthly-summary/preferences.json` for source runs, or `%LOCALAPPDATA%/MediaToolkit/runtime/monthly-summary/preferences.json` in the executable. Source and packaged preferences are independent.
 
 ## Combined-folder scan fix
 
@@ -192,7 +192,7 @@ To build alongside a running app without replacing its files, pass `--dist-dir d
 
 Local four-item 4K benchmark: serial 9.05 seconds, parallel 5.34 seconds, reordered cached export 1.14 seconds. This is a small workload, not a guaranteed full-month speedup. A 1.23-second HDR sample took 2.41 seconds with CPU filters and 2.86 seconds with GPU filters, which is why HDR acceleration is opt-in.
 
-Shared clip/photo caches persist across app restarts and are intentionally not removed by **Clear completed cache**, which clears completed job folders only. They consume additional disk space; hard-linked segment names do not duplicate file contents. Do not manually remove caches during an active export. Projects in different output folders use different shared caches.
+Shared clip/photo caches are reused during interrupted exports. After success, automatic cleanup removes completed job folders and shared caches when no interrupted jobs remain in that output directory. Projects in different output folders use different caches. The older manual Clear completed cache button only clears completed job contents.
 
 
 ## Export preflight and damaged files
@@ -208,3 +208,10 @@ Every export now completes preflight before starting new segment rendering:
 **Skip damaged photos (report)** is off by default. Enable it to omit photos that cannot be decoded, without changing or repairing originals. Every omission is recorded in `skipped-photos.json`, displayed in the log and counted in the completion status. Other errors, including permissions and video decode failures, still block export. A retry retains original segment indices and reuses good completed clips.
 
 The first full preflight can take time, especially for uncached video; its progress is separate from rendering. Validation cannot prevent a drive disconnect, a subsequent source change, a full disk caused by another app, or every encoder failure. Runtime checks, resumable caches and final frame-count/duration validation remain in place. The final MP4 is published only after successful joining and verification.
+
+
+## Automatic cleanup after success
+
+After publishing and verifying the final MP4, the default export removes `.monthly-summary-work`, `.monthly-summary-clips` and `.monthly-summary-photos` when they contain no unfinished jobs. Originals and exported videos are never cleanup targets. Failed/stopped jobs retain recovery data; if another unfinished job shares the output directory, its shared caches are preserved. Programmatic callers can explicitly set `cleanup_on_success=False` when they intentionally want to keep caches for repeated edits.
+
+Small manifests, preflight results and skipped-photo reports are copied into the app runtime's `export-reports/<job>` folder before deletion (source runs: repository `runtime`; packaged app: `%LOCALAPPDATA%/MediaToolkit/runtime`). These diagnostic records and tiny persistent coordination locks are app data, not rendered-media caches. Same-output-directory exports are serialized with an OS lock, and cleanup locks every cache entry before removing it. Unknown folders, junctions and symbolic links are rejected. If cleanup fails, the completed video remains valid and the UI log reports which temporary files remain.

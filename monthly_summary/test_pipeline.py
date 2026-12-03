@@ -10,7 +10,7 @@ class PipelineTests(unittest.TestCase):
             bad=root/'broken.jpg';bad.write_bytes(b'not an image');s=bad.stat()
             rows.append(dict(rows[0],path=str(bad),size=s.st_size,mtime_ns=s.st_mtime_ns))
             with self.assertRaisesRegex(ValueError,'broken.jpg'),patch.object(core,'render_one',side_effect=AssertionError('Preflight must block before render')):core.export(rows,root/'strict.mp4','small',1,False)
-            events=[];core.export(rows,root/'continued.mp4','small',1,False,lambda *a:events.append(a),skip_bad_photos=True)
+            events=[];core.export(rows,root/'continued.mp4','small',1,False,lambda *a:events.append(a),skip_bad_photos=True,cleanup_on_success=False)
             self.assertEqual(core.reel.video_stream(core.reel.probe(root/'continued.mp4'))['nb_frames'],'60')
             self.assertTrue(any('SKIPPED unreadable photo:' in e[2] for e in events))
             self.assertTrue(list((root/'.monthly-summary-work').glob('*/skipped-photos.json')))
@@ -36,9 +36,9 @@ class PipelineTests(unittest.TestCase):
     def test_reorder_reuses_clips_and_duration_reuses_photo(self):
         with tempfile.TemporaryDirectory() as tmp,patch.dict(core.SIZES,{'small':(128,72)}),patch.object(core,'choose_encoder',return_value='libx264'):
             root=Path(tmp);rows=self.photos(root)
-            core.export(rows,root/'first.mp4','small',1,False)
+            core.export(rows,root/'first.mp4','small',1,False,cleanup_on_success=False)
             with patch.object(core,'render_one',side_effect=AssertionError('Must reuse')):
-                core.export(list(reversed(rows)),root/'reverse.mp4','small',1,False)
+                core.export(list(reversed(rows)),root/'reverse.mp4','small',1,False,cleanup_on_success=False)
             with patch.object(core.reel,'open_photo',side_effect=AssertionError('Prepared photo must be reused')):
                 core.export(rows,root/'longer.mp4','small',2,False)
             self.assertEqual(core.reel.video_stream(core.reel.probe(root/'longer.mp4'))['nb_frames'],'120')

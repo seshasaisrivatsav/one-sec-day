@@ -52,7 +52,7 @@ class ExportSpeedTests(unittest.TestCase):
                 segments=list((root/'.monthly-summary-work').glob('*/00000.mov'));self.assertEqual(len(segments),1);mtime=segments[0].stat().st_mtime_ns
                 events=[]
                 with patch.object(core,'run_ffmpeg',wraps=real) as calls:
-                    core.export(rows,root/'out.mp4','small',1,False,lambda *a:events.append(a))
+                    core.export(rows,root/'out.mp4','small',1,False,lambda *a:events.append(a),cleanup_on_success=False)
                     self.assertEqual(calls.call_count,1);self.assertIn('concat',calls.call_args.args[0])
                 self.assertEqual(mtime,segments[0].stat().st_mtime_ns)
                 self.assertTrue(any('Reusing' in e[2] for e in events))

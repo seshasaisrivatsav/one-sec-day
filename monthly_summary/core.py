@@ -177,15 +177,26 @@ def valid_segment(path,frames,size):
                 and s.get('avg_frame_rate')=='30/1' and abs(float(s['duration'])-frames/30)<.04)
     except Exception:return False
 
-def export(rows,output,size='4K',photo_seconds=5,zoom=True,progress=lambda *a:None,encoding_mode='auto',skip_bad_photos=False):
+def export(rows,output,size='4K',photo_seconds=5,zoom=True,progress=lambda *a:None,encoding_mode='auto',skip_bad_photos=False,cleanup_on_success=True):
     if not rows:raise ValueError('No media in this month.')
     output=Path(output).resolve()
     # Changes to sources, captions, ordering or render settings invalidate the cache.
     fingerprint=dict(version=3,files=rows,size=size,photo_seconds=photo_seconds,zoom=zoom,encoding_mode=encoding_mode)
     key=hashlib.sha256(json.dumps(fingerprint,sort_keys=True).encode()).hexdigest()
-    work=output.parent/'.monthly-summary-work'/key;work.mkdir(parents=True,exist_ok=True)
-    with export_lock(work):
-        return _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode,skip_bad_photos)
+    from monthly_summary.cleanup import output_lock,clear_successful
+    with output_lock(output.parent):
+        work=output.parent/'.monthly-summary-work'/key;work.mkdir(parents=True,exist_ok=True)
+        with export_lock(work):
+            result=_export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode,skip_bad_photos)
+        if cleanup_on_success:
+            progress(1,1,'Cleaning completed export temporary files...')
+            try:
+                cleaned=clear_successful(output.parent)
+                if cleaned['interrupted_jobs_preserved']:progress(1,1,'Cleanup notice: interrupted jobs and their shared recovery caches were preserved.')
+            except (OSError,ValueError,RuntimeError) as error:
+                progress(1,1,'Cleanup warning: video completed, but some temporary files remain: '+str(error))
+        progress(1,1,'Complete: '+str(output))
+        return result
 
 def render_one(row,size,photo_seconds,zoom,progress,work,encoder,gpu_hdr=False):
     rows=[row]
@@ -284,7 +295,6 @@ def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode,skip
     job_control.checkpoint()
     partial.rename(output)
     reel.write_json(work/'completed.json',dict(output=str(output),bytes=output.stat().st_size))
-    progress(total+max(1,total*.1),total+max(1,total*.1),'Complete: '+str(output))
     return str(output)
 
 def cli():

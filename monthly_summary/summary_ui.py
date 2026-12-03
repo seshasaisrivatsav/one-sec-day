@@ -156,7 +156,7 @@ def enhanced_window(Base):
             elif self.action=='cache':self.status.setText(f"Freed {services.bytes_text(result['freed'])}; {result['skipped']} active caches skipped.")
             else:
                 super().on_result(result)
-                if self.action=='export' and getattr(self,'skipped_photos',0):self.status.setText(f'Complete with {self.skipped_photos} damaged photo(s) omitted: {result}. See skip report in export cache.')
+                if self.action=='export' and getattr(self,'skipped_photos',0):self.status.setText(f'Complete with {self.skipped_photos} damaged photo(s) omitted: {result}. See skip report in app runtime/export-reports.')
                 if self.action=='detect':self.advanced.setChecked(True)
                 if self.action=='scan':
                     self.status.setText(f'{len(self.rows)} media loaded from combined folders; {len(self.issues)} scan notes. Export uses the displayed order.')
@@ -167,6 +167,7 @@ def enhanced_window(Base):
 
         def on_progress(self,n,total,text):
             if text.startswith('SKIPPED unreadable photo:'):self.skipped_photos+=1;self.log.appendPlainText(text)
+            if text.startswith('Cleanup '):self.log.appendPlainText(text)
             preflight=text.startswith('Preflight ')
             if getattr(self,'in_preflight',False) and not preflight:
                 self.elapsed=0;self.fraction=0;self.cached_fraction=0;self.last_tick=time.monotonic()
