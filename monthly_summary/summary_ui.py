@@ -2,11 +2,12 @@
 from pathlib import Path
 import time,re,shutil
 from PySide6 import QtCore,QtWidgets
-from monthly_summary import core,summary_services as services
+from monthly_summary import core,summary_services as services,job_control
 
 def enhanced_window(Base):
     class SummaryWindow(Base):
         def __init__(self):
+            self.retry_task=None;self.retry_available=False
             self.ready=False
             super().__init__()
             self.resize(1380,950);self.tabs.setCurrentIndex(0)
@@ -62,6 +63,7 @@ def enhanced_window(Base):
             from monthly_summary.media_table import MediaModel,MediaFilter,MediaView
             old=self.table;index=layout.indexOf(old);layout.removeWidget(old);old.deleteLater()
             self.table=MediaView();self.media_model=MediaModel(self);self.media_filter=MediaFilter(self);self.media_filter.setSourceModel(self.media_model);self.table.setModel(self.media_filter)
+            self.table.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
             self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows);self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
             self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Interactive);self.table.horizontalHeader().setStretchLastSection(True)
             for col,width in enumerate([50,130,220,240,240,150,300]):self.table.setColumnWidth(col,width)
@@ -77,13 +79,19 @@ def enhanced_window(Base):
             self.recovery_button=QtWidgets.QPushButton('Resume / discard...');self.recovery_button.clicked.connect(self.recovery_dialog)
             workbar.addWidget(self.working_dir,1);workbar.addWidget(self.work_browse);workbar.addWidget(self.recovery_button)
             self.tune_button=QtWidgets.QPushButton('Tune render speed');self.tune_button.clicked.connect(self.tune_speed);workbar.addWidget(self.tune_button)
+            toolsbar=QtWidgets.QHBoxLayout();layout.insertLayout(layout.indexOf(self.settings)+1,toolsbar)
+            self.preview_button=QtWidgets.QPushButton('Preview selected...');self.preview_button.clicked.connect(self.preview_export)
+            self.retry_button=QtWidgets.QPushButton('Retry last export');self.retry_button.clicked.connect(self.retry_export)
+            self.stall_minutes=QtWidgets.QSpinBox();self.stall_minutes.setRange(1,30);self.stall_minutes.setValue(5);self.stall_minutes.setSuffix(' min without progress')
+            self.stall_minutes.setToolTip('Paused time is excluded. Final MP4 faststart joining has a minimum 30-minute quiet grace period.')
+            toolsbar.addWidget(self.preview_button);toolsbar.addWidget(self.retry_button);toolsbar.addStretch();toolsbar.addWidget(QtWidgets.QLabel('Stall detection:'));toolsbar.addWidget(self.stall_minutes)
             self.metrics=QtWidgets.QLabel('');layout.insertWidget(layout.indexOf(self.progress)+1,self.metrics)
             self.timer=QtCore.QTimer(self);self.timer.setInterval(1000);self.timer.timeout.connect(self.tick)
             self.elapsed=0;self.fraction=0;self.reused=set();self.last_tick=time.monotonic()
             self.preferences_timer=QtCore.QTimer(self);self.preferences_timer.setSingleShot(True);self.preferences_timer.timeout.connect(self.save_preferences)
             for e,_,_ in self.folders:e.textChanged.connect(self.changed)
             for e in self.parents.values():e.textChanged.connect(self.changed)
-            for signal in [self.month.dateChanged,self.filter_month.toggled,self.ordering.currentIndexChanged,self.recursive.toggled,self.modified_fallback.toggled,self.advanced.toggled,self.resolution.currentTextChanged,self.seconds.valueChanged,self.zoom.toggled,self.skip_bad_photos.toggled,self.encoder.currentIndexChanged,self.output_dir.textChanged,self.working_dir.textChanged]:signal.connect(self.changed)
+            for signal in [self.month.dateChanged,self.filter_month.toggled,self.ordering.currentIndexChanged,self.recursive.toggled,self.modified_fallback.toggled,self.advanced.toggled,self.resolution.currentTextChanged,self.seconds.valueChanged,self.zoom.toggled,self.skip_bad_photos.toggled,self.encoder.currentIndexChanged,self.output_dir.textChanged,self.working_dir.textChanged,self.stall_minutes.valueChanged]:signal.connect(self.changed)
             try:self.restore_settings(services.load_preferences())
             except (ValueError,TypeError,AttributeError):self.log.appendPlainText('Some saved settings were invalid; using defaults.')
             self.ready=True;self.update_buttons();self.refresh_estimate()
@@ -91,9 +99,10 @@ def enhanced_window(Base):
             scroll=QtWidgets.QScrollArea();scroll.setWidgetResizable(True);self.tabs.removeTab(0);scroll.setWidget(root);self.tabs.insertTab(0,scroll,'Monthly Summary');self.tabs.setCurrentIndex(0)
 
         def settings_data(self):
-            return dict(parents={k:e.text() for k,e in self.parents.items()},folders=[e.text() for e,_,_ in self.folders],advanced=self.advanced.isChecked(),month=self.month.date().toString('yyyy-MM'),filter_month=self.filter_month.isChecked(),ordering=self.ordering.currentData(),recursive=self.recursive.isChecked(),fallback=self.modified_fallback.isChecked(),resolution=self.resolution.currentText(),seconds=self.seconds.value(),zoom=self.zoom.isChecked(),encoder=self.encoder.currentData(),output_dir=self.output_dir.text(),skip_bad_photos=self.skip_bad_photos.isChecked(),working_dir=self.working_dir.text())
+            return dict(parents={k:e.text() for k,e in self.parents.items()},folders=[e.text() for e,_,_ in self.folders],advanced=self.advanced.isChecked(),month=self.month.date().toString('yyyy-MM'),filter_month=self.filter_month.isChecked(),ordering=self.ordering.currentData(),recursive=self.recursive.isChecked(),fallback=self.modified_fallback.isChecked(),resolution=self.resolution.currentText(),seconds=self.seconds.value(),zoom=self.zoom.isChecked(),encoder=self.encoder.currentData(),output_dir=self.output_dir.text(),skip_bad_photos=self.skip_bad_photos.isChecked(),working_dir=self.working_dir.text(),stall_minutes=self.stall_minutes.value())
 
         def restore_settings(self,data):
+            self.stall_minutes.setValue(int(data.get('stall_minutes',5)))
             self.working_dir.setText(str(data.get('working_dir','')))
             self.skip_bad_photos.setChecked(bool(data.get('skip_bad_photos',False)))
             self.filter_month.setChecked(bool(data.get('filter_month',False)))
@@ -122,6 +131,9 @@ def enhanced_window(Base):
             if not self.ready:return
             busy=self.job is not None
             for widget in [self.source_panel,self.table,self.open_project_button,self.save_project_button,self.duplicates,self.include_all,self.exclude_flags,self.output_dir,self.output_browse,self.cache_button,self.working_dir,self.work_browse,self.recovery_button,self.tune_button]:widget.setEnabled(not busy)
+            self.preview_button.setEnabled(not busy and bool(services.selected(self.rows)))
+            self.retry_button.setEnabled(not busy and self.retry_available and self.retry_task is not None)
+            self.stall_minutes.setEnabled(not busy)
             self.export_button.setEnabled(not busy and (bool(services.selected(self.rows)) or (not self.rows and (any(e.text().strip() for e in self.parents.values()) or any(e.text().strip() for e,_,_ in self.folders)))))
 
         def scan(self):
@@ -160,19 +172,31 @@ def enhanced_window(Base):
             elif self.action=='cache':self.status.setText('Cleanup complete. Interrupted recovery data preserved where necessary.')
             else:
                 super().on_result(result)
-                if self.action=='export' and getattr(self,'skipped_photos',0):self.status.setText(f'Complete with {self.skipped_photos} damaged photo(s) omitted: {result}. See skip report in app runtime/export-reports.')
-                if self.action=='export' and getattr(self,'cleanup_warning',''):self.status.setText('Completed - cleanup needs attention. '+self.cleanup_warning)
+                if self.action in {'export','preview'} and getattr(self,'skipped_photos',0):self.status.setText(f'Complete with {self.skipped_photos} damaged photo(s) omitted: {result}. See skip report in app runtime/export-reports.')
+                if self.action in {'export','preview'} and getattr(self,'cleanup_warning',''):self.status.setText('Completed - cleanup needs attention. '+self.cleanup_warning)
                 if self.action=='detect':self.advanced.setChecked(True)
                 if self.action=='scan':
                     self.status.setText(f'{len(self.rows)} media loaded from combined folders; {len(self.issues)} scan notes. Export uses the displayed order.')
+            if self.action in {'export','preview'} and getattr(self,'chapter_warning',''):self.status.setText('Video complete. '+self.chapter_warning)
             self.refresh_estimate()
 
         def start(self,action,fn):
-            self.phase='Starting';self.cleanup_warning='';self.skipped_photos=0;self.in_preflight=False;self.elapsed=0;self.fraction=0;self.cached_fraction=0;self.reused=set();self.last_tick=time.monotonic();super().start(action,fn);self.timer.start()
+            if action in {'export','preview'}:self.retry_task=(action,fn);self.retry_available=False
+            timeout=self.stall_minutes.value()*60
+            original=fn
+            def controlled(progress):
+                control=job_control.current()
+                if control:control.stall_seconds=timeout
+                return original(progress)
+            fn=controlled
+            self.chapter_warning='';self.phase='Starting';self.cleanup_warning='';self.skipped_photos=0;self.in_preflight=False;self.elapsed=0;self.fraction=0;self.cached_fraction=0;self.reused=set();self.last_tick=time.monotonic();super().start(action,fn);self.timer.start()
 
         def on_progress(self,n,total,text):
             if text.startswith('SKIPPED unreadable photo:'):self.skipped_photos+=1;self.log.appendPlainText(text)
             if text.startswith('Cleanup '):self.cleanup_warning=text;self.log.appendPlainText(text)
+            if text.startswith('Chapter '):
+                self.log.appendPlainText(text)
+                if text.startswith('Chapter warning:'):self.chapter_warning=text
             preflight=text.startswith('Preflight ')
             phase='Validating' if preflight else 'Joining' if text.startswith('Joining') else 'Copying' if text.startswith('Copying') else 'Verifying copy' if text.startswith('Verifying copied') else 'Cleanup' if text.startswith(('Cleaning','Cleanup')) else 'Complete' if text.startswith('Complete:') else 'Rendering' if text.startswith(('[h264','[libx','Rendered','Reusing')) else getattr(self,'phase','Starting')
             if phase!=getattr(self,'phase','Starting'):
@@ -225,7 +249,7 @@ def enhanced_window(Base):
                 m=job['manifest'];request=job['request'];output=request.get('output','')
                 if not output or Path(output).exists():output,_=QtWidgets.QFileDialog.getSaveFileName(dialog,'Resume export',str(Path(self.output_dir.text())/'resumed_summary.mp4'),'MP4 (*.mp4)')
                 if not output:return
-                dialog.accept();self.start('export',lambda p:core.export(m['files'],output,m['size'],m['photo_seconds'],m['zoom'],p,encoding_mode=request.get('encoding_mode','auto'),skip_bad_photos=request.get('skip_bad_photos',False),working_dir=directory))
+                dialog.accept();self.start('export',lambda p:core.export(m['files'],output,m['size'],m['photo_seconds'],m['zoom'],p,encoding_mode=request.get('encoding_mode','auto'),skip_bad_photos=request.get('skip_bad_photos',False),working_dir=directory,generate_chapters=request.get('generate_chapters',True)))
             def discard_job():
                 job=selected()
                 if not job:return
@@ -252,6 +276,32 @@ def enhanced_window(Base):
                 data=services.load_project(path);self.restore_settings(data['settings']);self.rows=data['rows'];self.issues=data['issues'];self.populate()
                 missing=sum(not Path(r['path']).is_file() for r in self.rows);self.status.setText(f'Project loaded: {len(self.rows)} media, {missing} missing. Export also checks whether sources have changed.')
             except (OSError,ValueError,TypeError,KeyError) as e:QtWidgets.QMessageBox.warning(self,'Open failed',str(e))
+
+        def on_error(self,text):
+            if self.action in {'export','preview'}:self.retry_available=True
+            super().on_error(text)
+
+        def on_cancelled(self,text):
+            if self.action in {'export','preview'}:self.retry_available=True
+            super().on_cancelled(text)
+
+        def retry_export(self):
+            if self.retry_task and self.retry_available:self.start(*self.retry_task)
+
+        def preview_export(self):
+            from monthly_summary.preview import sample
+            indices=sorted(self.media_filter.mapToSource(index).row() for index in self.table.selectionModel().selectedRows())
+            rows=[self.rows[i] for i in indices if self.rows[i].get('included',True)]
+            if not indices:
+                included=services.selected(self.rows)
+                rows=[included[i] for i in sorted({0,len(included)//2,len(included)-1})] if included else []
+            try:rows=sample(rows)
+            except ValueError as error:QtWidgets.QMessageBox.information(self,'Preview',str(error));return
+            if QtWidgets.QMessageBox.question(self,'Short preview',f'Render {len(rows)} item(s), up to 5 seconds each, using current export settings? The full monthly selection is unchanged.')!=QtWidgets.QMessageBox.Yes:return
+            output,_=QtWidgets.QFileDialog.getSaveFileName(self,'Save preview',str(Path(self.output_dir.text())/'monthly_preview.mp4'),'MP4 (*.mp4)')
+            if not output:return
+            size=self.resolution.currentText();seconds=min(5,self.seconds.value());zoom=self.zoom.isChecked();mode=self.encoder.currentData();skip=self.skip_bad_photos.isChecked();working=self.working_dir.text().strip() or None
+            self.start('preview',lambda p:core.export(rows,output,size,seconds,zoom,p,encoding_mode=mode,skip_bad_photos=skip,working_dir=working,generate_chapters=False))
 
         def export(self):
             if not self.rows:self.export_after_scan=True;self.scan();return

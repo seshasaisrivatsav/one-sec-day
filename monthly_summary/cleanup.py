@@ -49,7 +49,7 @@ def clear_successful(output_dir):
         for folder in sorted(targets):locks.enter_context(core.export_lock(folder))
         for folder in jobs:
             report=runtime_dir()/'export-reports'/folder.name;report.mkdir(parents=True,exist_ok=True)
-            for name in ('request.json','manifest.json','preflight.json','skipped-photos.json','completed.json'):
+            for name in ('request.json','manifest.json','preflight.json','skipped-photos.json','chapters.json','completed.json'):
                 if (folder/name).exists():shutil.copy2(folder/name,report/name)
         removed=0
         for folder in targets:

@@ -118,7 +118,13 @@ def run_ffmpeg(args,folder,duration,progress):
         try:
             if control:control.attach(proc)
             job_control.checkpoint()
-            for line in proc.stdout:
+            from monthly_summary.watchdog import lines
+            timeout=getattr(control,'stall_seconds',300) if control else 300
+            if '+faststart' in args:timeout=max(timeout,1800) # large MP4 relocation can be quiet
+            target=Path(str(args[-1])) if str(args[-1])!='-' else None
+            if target and not target.is_absolute():target=Path(folder)/target
+            def diagnose():reel.write_json(Path(folder)/'stall-report.json',dict(timeout_seconds=timeout,pid=proc.pid,args=list(map(str,args)),output=str(target)))
+            for line in lines(proc,control,target,timeout,diagnose):
                 job_control.checkpoint()
                 if time.monotonic()-last_space_check>5:
                     last_space_check=time.monotonic()
@@ -192,7 +198,7 @@ def valid_segment(path,frames,size):
                 and s.get('avg_frame_rate')=='30/1' and abs(float(s['duration'])-frames/30)<.04)
     except Exception:return False
 
-def export(rows,output,size='4K',photo_seconds=5,zoom=True,progress=lambda *a:None,encoding_mode='auto',skip_bad_photos=False,cleanup_on_success=True,working_dir=None):
+def export(rows,output,size='4K',photo_seconds=5,zoom=True,progress=lambda *a:None,encoding_mode='auto',skip_bad_photos=False,cleanup_on_success=True,working_dir=None,generate_chapters=True):
     if not rows:raise ValueError('No media in this month.')
     output=Path(output).resolve()
     if size not in SIZES:raise ValueError('Invalid output resolution.')
@@ -212,8 +218,8 @@ def export(rows,output,size='4K',photo_seconds=5,zoom=True,progress=lambda *a:No
         for root in sorted({output.parent,cache_root}):locks.enter_context(output_lock(root))
         work=cache_root/'.monthly-summary-work'/key;work.mkdir(parents=True,exist_ok=True)
         with export_lock(work):
-            reel.write_json(work/'request.json',dict(output=str(output),working_dir=str(cache_root),encoding_mode=encoding_mode,skip_bad_photos=skip_bad_photos))
-            result=_export(rows,cache_root/output.name,size,photo_seconds,zoom,progress,work,encoding_mode,skip_bad_photos,destination=output)
+            reel.write_json(work/'request.json',dict(output=str(output),working_dir=str(cache_root),encoding_mode=encoding_mode,skip_bad_photos=skip_bad_photos,generate_chapters=generate_chapters))
+            result=_export(rows,cache_root/output.name,size,photo_seconds,zoom,progress,work,encoding_mode,skip_bad_photos,destination=output,generate_chapters=generate_chapters)
         if cleanup_on_success:
             progress(1,1,'Cleaning completed export temporary files...')
             try:
@@ -294,7 +300,7 @@ def render_one(row,size,photo_seconds,zoom,progress,work,encoder,gpu_hdr=False):
         partial_segment.replace(target)
     return segments[0]
 
-def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode,skip_bad_photos=False,destination=None):
+def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode,skip_bad_photos=False,destination=None,generate_chapters=True):
     if not rows: raise ValueError('No media in this month.')
     if not 1<=photo_seconds<=30: raise ValueError('Photo duration must be 1–30 seconds.')
     output=Path(output).resolve()
@@ -324,6 +330,15 @@ def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode,skip
     from monthly_summary.publication import publish
     destination=Path(destination) if destination else output
     publish(partial,destination,progress)
+    if generate_chapters:
+        from monthly_summary.chapters import build,write
+        report=build([rows[int(p.stem)] for p in segments],counts)
+        reel.write_json(work/'chapters.json',report)
+        try:
+            chapter_path=write(destination,report)
+            progress(1,1,'Chapter log: '+str(chapter_path))
+            for warning in report['warnings']:progress(1,1,'Chapter notice: '+warning)
+        except OSError as error:progress(1,1,'Chapter warning: video completed; chapter log could not be saved: '+str(error))
     reel.write_json(work/'completed.json',dict(output=str(destination),bytes=destination.stat().st_size))
     return str(destination)
 

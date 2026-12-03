@@ -3,6 +3,7 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor,as_completed
 import json,math,shutil,threading,time
 from monthly_summary import core,pipeline,job_control
+from monthly_summary.watchdog import StalledError
 
 def check(rows,output,size,seconds,zoom,encoder,work,progress,skip_bad_photos=False,gpu_hdr=False):
     if Path(output).exists():raise ValueError('Output already exists; choose a new filename.')
@@ -55,14 +56,14 @@ def check(rows,output,size,seconds,zoom,encoder,work,progress,skip_bad_photos=Fa
                     if json.loads(marker.read_text())==identity:return dict(status='ready',check='cached full video decode',path=row['path'])
                 except (OSError,ValueError):pass
                 started=time.monotonic()
-                core.run_ffmpeg(['-xerror','-err_detect','explode','-threads',str(core.render_threads()),'-i',row['path'],'-map',f"0:{stream['index']}",'-map','0:a?','-f','null','-'],folder,duration,lambda f:progress(complete+f,len(rows),'Preflight decoding '+Path(row['path']).name+f' ({f:.0%}, {f*duration/max(.01,time.monotonic()-started):.1f}x realtime)'))
+                core.run_ffmpeg(['-xerror','-err_detect','explode','-threads',str(core.render_threads()),'-i',row['path'],'-map',f"0:{stream['index']}",'-map','0:a?','-t',str(duration),'-f','null','-'],folder,duration,lambda f:progress(complete+f,len(rows),'Preflight decoding '+Path(row['path']).name+f' ({f:.0%}, {f*duration/max(.01,time.monotonic()-started):.1f}x realtime)'))
                 core.unchanged(row);core.reel.write_json(marker,identity)
             return dict(status='ready',check='full video/audio decode',path=row['path'])
     def task(i,row):
         nonlocal complete
         try:
             with source_locks[row['path']]:result=validate(i,row)
-        except job_control.Cancelled:raise
+        except (job_control.Cancelled,StalledError):raise
         except pipeline.PhotoDecodeError as error:result=dict(status='skipped' if skip_bad_photos else 'blocked',path=row['path'],reason=str(error))
         except Exception as error:result=dict(status='blocked',path=row['path'],reason=str(error))
         with guard:
