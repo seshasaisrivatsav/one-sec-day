@@ -3,6 +3,9 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor,as_completed
 import hashlib,json,math,os,shutil,threading
 from monthly_summary import core,job_control
+from PIL import UnidentifiedImageError
+
+class PhotoDecodeError(ValueError):pass
 
 def digest(data):return hashlib.sha256(json.dumps(data,sort_keys=True).encode()).hexdigest()
 
@@ -26,18 +29,24 @@ def prepared_photo(row,w,h,cache_root):
                     image.load()
                     if image.size==(w,h):return target
             except (OSError,ValueError):pass
-        photo=core.reel.open_photo(row['path'])
+        try:photo=core.reel.open_photo(row['path'])
+        except (OSError,ValueError) as error:
+            if isinstance(error,UnidentifiedImageError) or any(s in str(error).lower() for s in ('truncated','broken data stream','cannot identify image')):
+                raise PhotoDecodeError('Unreadable photo: '+row['path']+' — '+str(error)) from error
+            raise
         core.reel.ImageOps.pad(photo,(w,h),method=core.reel.Image.Resampling.LANCZOS,color='black').save(folder/'photo.partial.png')
         core.unchanged(row);(folder/'photo.partial.png').replace(target)
     return target
 
-def render_segments(rows,output,size,seconds,zoom,progress,work,encoder,gpu_hdr=False):
+def render_segments(rows,output,size,seconds,zoom,progress,work,encoder,gpu_hdr=False,skip_bad_photos=False,preflight_skipped=None):
     counts=[max(1,math.ceil((r['duration'] if r['kind']=='video' else seconds)*30-1e-7)) for r in rows]
     weights=[n/30 for n in counts];total=sum(weights);budget=total+max(1,total*.1)
     done=[0.0]*len(rows);guard=threading.RLock();control=job_control.current() or job_control.Control()
     cache=Path(output).parent/'.monthly-summary-clips';cache.mkdir(parents=True,exist_ok=True)
-    groups={}
-    for i,row in enumerate(rows):groups.setdefault(clip_key(row,size,seconds,zoom,encoder,gpu_hdr),[]).append(i)
+    groups={};skipped=dict(preflight_skipped or {})
+    for i,row in enumerate(rows):
+        if i in skipped:done[i]=1;continue
+        groups.setdefault(clip_key(row,size,seconds,zoom,encoder,gpu_hdr),[]).append(i)
     def report(indices,fraction,text):
         with guard:
             for i in indices:done[i]=max(done[i],min(1,fraction))*1.0
@@ -58,7 +67,14 @@ def render_segments(rows,output,size,seconds,zoom,progress,work,encoder,gpu_hdr=
                     def step(n,t,text):
                         report(indices,min(1,n),f'[{encoder}] Exporting {i+1}/{len(rows)}: '+Path(row['path']).name+' — '+text)
                     options={'gpu_hdr':True} if gpu_hdr else {}
-                    core.render_one(row,size,seconds,zoom,step,folder,encoder,**options)
+                    try:core.render_one(row,size,seconds,zoom,step,folder,encoder,**options)
+                    except PhotoDecodeError as error:
+                        if not skip_bad_photos:raise
+                        with guard:
+                            for index in indices:skipped[index]=dict(path=rows[index]['path'],reason=str(error))
+                            core.reel.write_json(work/'skipped-photos.json',list(skipped.values()))
+                        report(indices,1,'SKIPPED unreadable photo: '+str(error))
+                        return key
                     core.unchanged(row);report(indices,1,'Rendered '+Path(row['path']).name)
                 for index in indices:
                     alias=work/f'{index:05}.mov'
@@ -77,4 +93,4 @@ def render_segments(rows,output,size,seconds,zoom,progress,work,encoder,gpu_hdr=
             control.stop()
             for future in futures:future.cancel()
             raise
-    return [work/f'{i:05}.mov' for i in range(len(rows))],counts
+    return [work/f'{i:05}.mov' for i in range(len(rows)) if i not in skipped],[c for i,c in enumerate(counts) if i not in skipped]

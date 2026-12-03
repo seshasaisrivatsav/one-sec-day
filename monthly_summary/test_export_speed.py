@@ -26,6 +26,7 @@ class ExportSpeedTests(unittest.TestCase):
                 return real(args,*rest)
             with patch.dict(core.SIZES,{'small':(320,180)}),patch.object(core,'choose_encoder',return_value='h264_nvenc'),patch.object(core,'run_ffmpeg',side_effect=render):
                 core.export(rows,root/'out.mp4','small',1,False)
+            calls=[a for a in calls if '-filter_complex' in a]
             self.assertIn('-hwaccel',calls[0])
             software_gpu=next(i for i,a in enumerate(calls) if '-hwaccel' not in a and 'h264_nvenc' in a)
             cpu=next(i for i,a in enumerate(calls) if 'libx264' in a)

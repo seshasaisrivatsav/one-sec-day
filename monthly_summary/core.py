@@ -177,7 +177,7 @@ def valid_segment(path,frames,size):
                 and s.get('avg_frame_rate')=='30/1' and abs(float(s['duration'])-frames/30)<.04)
     except Exception:return False
 
-def export(rows,output,size='4K',photo_seconds=5,zoom=True,progress=lambda *a:None,encoding_mode='auto'):
+def export(rows,output,size='4K',photo_seconds=5,zoom=True,progress=lambda *a:None,encoding_mode='auto',skip_bad_photos=False):
     if not rows:raise ValueError('No media in this month.')
     output=Path(output).resolve()
     # Changes to sources, captions, ordering or render settings invalidate the cache.
@@ -185,7 +185,7 @@ def export(rows,output,size='4K',photo_seconds=5,zoom=True,progress=lambda *a:No
     key=hashlib.sha256(json.dumps(fingerprint,sort_keys=True).encode()).hexdigest()
     work=output.parent/'.monthly-summary-work'/key;work.mkdir(parents=True,exist_ok=True)
     with export_lock(work):
-        return _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode)
+        return _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode,skip_bad_photos)
 
 def render_one(row,size,photo_seconds,zoom,progress,work,encoder,gpu_hdr=False):
     rows=[row]
@@ -255,7 +255,7 @@ def render_one(row,size,photo_seconds,zoom,progress,work,encoder,gpu_hdr=False):
         partial_segment.replace(target)
     return segments[0]
 
-def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode):
+def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode,skip_bad_photos=False):
     if not rows: raise ValueError('No media in this month.')
     if not 1<=photo_seconds<=30: raise ValueError('Photo duration must be 1–30 seconds.')
     output=Path(output).resolve()
@@ -269,7 +269,12 @@ def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode):
     progress(0,len(rows)+1,'Encoder: '+encoder)
     reel.write_json(work/'manifest.json',dict(files=rows,size=size,photo_seconds=photo_seconds,zoom=zoom))
     from monthly_summary.pipeline import render_segments
-    segments,counts=render_segments(rows,output,size,photo_seconds,zoom,progress,work,encoder,gpu_hdr=encoding_mode=='auto_hdr')
+    (work/'skipped-photos.json').unlink(missing_ok=True)
+    from monthly_summary.preflight import check
+    skipped=check(rows,output,size,photo_seconds,zoom,encoder,work,progress,skip_bad_photos,encoding_mode=='auto_hdr')
+    for item in skipped.values():progress(0,1,'SKIPPED unreadable photo: '+item['path']+' — '+item['reason'])
+    segments,counts=render_segments(rows,output,size,photo_seconds,zoom,progress,work,encoder,gpu_hdr=encoding_mode=='auto_hdr',skip_bad_photos=skip_bad_photos,preflight_skipped=skipped)
+    if not segments:raise ValueError('No readable media remains to export. See skipped-photos.json in the export cache.')
     listing=work/'concat.txt';listing.write_text(''.join(f"file '{p.name}'\n" for p in segments),encoding='ascii')
     partial=work/'combined.mp4';total=sum(counts)/30
     run_ffmpeg(['-y','-f','concat','-safe','1','-i',listing.name,'-map','0:v:0','-map','0:a:0','-c:v','copy','-video_track_timescale','30000','-c:a','aac','-b:a','192k','-movflags','+faststart',partial],work,total,lambda f:progress(total+f*max(1,total*.1),total+max(1,total*.1),'Joining and verifying monthly video'))

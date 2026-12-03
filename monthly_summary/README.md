@@ -168,7 +168,7 @@ Monthly Summary now defaults to **all media in the selected folders**, recursive
 
 **Filter to month** is optional and off by default, including when loading preferences created by older builds. Its labeled control is beside the ordering selector. When enabled, skipped dates are reported in the scan notes instead of silently disappearing. The export filename derives from the actual media month, or `combined_summary.mp4` for multiple months. The page scrolls on smaller screens so controls remain reachable.
 
-AppleDouble files beginning `._` are ignored. Unreadable/empty media files are listed separately and do not prevent the remaining valid files from exporting. Scanning is not a full decode integrity test; a damaged stream can still fail later during rendering.
+AppleDouble files beginning `._` are ignored. Unreadable/empty media files are listed separately and do not prevent the remaining valid files from exporting. Scanning reads metadata; the mandatory export preflight performs the deeper checks described below.
 
 
 ## Faster rendering
@@ -193,3 +193,18 @@ To build alongside a running app without replacing its files, pass `--dist-dir d
 Local four-item 4K benchmark: serial 9.05 seconds, parallel 5.34 seconds, reordered cached export 1.14 seconds. This is a small workload, not a guaranteed full-month speedup. A 1.23-second HDR sample took 2.41 seconds with CPU filters and 2.86 seconds with GPU filters, which is why HDR acceleration is opt-in.
 
 Shared clip/photo caches persist across app restarts and are intentionally not removed by **Clear completed cache**, which clears completed job folders only. They consume additional disk space; hard-linked segment names do not duplicate file contents. Do not manually remove caches during an active export. Projects in different output folders use different shared caches.
+
+
+## Export preflight and damaged files
+
+Every export now completes preflight before starting new segment rendering:
+
+- Validate selected source identity, duration, output settings, output availability and encoder availability.
+- Fully decode and prepare uncached photos; fully decode uncached video/audio streams with FFmpeg errors treated as failures. Unchanged, previously validated video sources and verified completed rendered segments can reuse their cache.
+- Collect per-file failures into `preflight.json` in the matching `.monthly-summary-work/<job>` directory. Blocking failures prevent rendering.
+- Recheck free space after preparation against an estimated additional-space budget for intermediates and final output. Bitrate and filesystem behavior vary, so this is an estimate, not a disk reservation.
+- Serialize duplicate source validation and keep concurrency bounded. Pause/Stop also control validation FFmpeg processes.
+
+**Skip damaged photos (report)** is off by default. Enable it to omit photos that cannot be decoded, without changing or repairing originals. Every omission is recorded in `skipped-photos.json`, displayed in the log and counted in the completion status. Other errors, including permissions and video decode failures, still block export. A retry retains original segment indices and reuses good completed clips.
+
+The first full preflight can take time, especially for uncached video; its progress is separate from rendering. Validation cannot prevent a drive disconnect, a subsequent source change, a full disk caused by another app, or every encoder failure. Runtime checks, resumable caches and final frame-count/duration validation remain in place. The final MP4 is published only after successful joining and verification.

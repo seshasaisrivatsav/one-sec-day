@@ -12,6 +12,8 @@ def enhanced_window(Base):
             self.resize(1380,950);self.tabs.setCurrentIndex(0)
             self.encoder.addItem('GPU + HDR tone mapping (experimental)','auto_hdr')
             self.encoder.setToolTip('Auto preserves existing HDR tone mapping. Experimental GPU HDR can change brightness/color; compare a short export first.')
+            self.skip_bad_photos=QtWidgets.QCheckBox('Skip damaged photos (report)')
+            self.settings.layout().insertWidget(4,self.skip_bad_photos)
             root=self.tabs.widget(0);layout=root.layout()
             self.setStyleSheet('''QMainWindow,QTabWidget::pane {background:#141c28;color:#e6edf7;}
                 QWidget {font-size:13px;background:#141c28;color:#e6edf7;} QLabel,QGroupBox,QCheckBox {color:#e6edf7;}
@@ -70,7 +72,7 @@ def enhanced_window(Base):
             self.preferences_timer=QtCore.QTimer(self);self.preferences_timer.setSingleShot(True);self.preferences_timer.timeout.connect(self.save_preferences)
             for e,_,_ in self.folders:e.textChanged.connect(self.changed)
             for e in self.parents.values():e.textChanged.connect(self.changed)
-            for signal in [self.month.dateChanged,self.filter_month.toggled,self.ordering.currentIndexChanged,self.recursive.toggled,self.modified_fallback.toggled,self.advanced.toggled,self.resolution.currentTextChanged,self.seconds.valueChanged,self.zoom.toggled,self.encoder.currentIndexChanged,self.output_dir.textChanged]:signal.connect(self.changed)
+            for signal in [self.month.dateChanged,self.filter_month.toggled,self.ordering.currentIndexChanged,self.recursive.toggled,self.modified_fallback.toggled,self.advanced.toggled,self.resolution.currentTextChanged,self.seconds.valueChanged,self.zoom.toggled,self.skip_bad_photos.toggled,self.encoder.currentIndexChanged,self.output_dir.textChanged]:signal.connect(self.changed)
             try:self.restore_settings(services.load_preferences())
             except (ValueError,TypeError,AttributeError):self.log.appendPlainText('Some saved settings were invalid; using defaults.')
             self.ready=True;self.update_buttons();self.refresh_estimate()
@@ -78,9 +80,10 @@ def enhanced_window(Base):
             scroll=QtWidgets.QScrollArea();scroll.setWidgetResizable(True);self.tabs.removeTab(0);scroll.setWidget(root);self.tabs.insertTab(0,scroll,'Monthly Summary');self.tabs.setCurrentIndex(0)
 
         def settings_data(self):
-            return dict(parents={k:e.text() for k,e in self.parents.items()},folders=[e.text() for e,_,_ in self.folders],advanced=self.advanced.isChecked(),month=self.month.date().toString('yyyy-MM'),filter_month=self.filter_month.isChecked(),ordering=self.ordering.currentData(),recursive=self.recursive.isChecked(),fallback=self.modified_fallback.isChecked(),resolution=self.resolution.currentText(),seconds=self.seconds.value(),zoom=self.zoom.isChecked(),encoder=self.encoder.currentData(),output_dir=self.output_dir.text())
+            return dict(parents={k:e.text() for k,e in self.parents.items()},folders=[e.text() for e,_,_ in self.folders],advanced=self.advanced.isChecked(),month=self.month.date().toString('yyyy-MM'),filter_month=self.filter_month.isChecked(),ordering=self.ordering.currentData(),recursive=self.recursive.isChecked(),fallback=self.modified_fallback.isChecked(),resolution=self.resolution.currentText(),seconds=self.seconds.value(),zoom=self.zoom.isChecked(),encoder=self.encoder.currentData(),output_dir=self.output_dir.text(),skip_bad_photos=self.skip_bad_photos.isChecked())
 
         def restore_settings(self,data):
+            self.skip_bad_photos.setChecked(bool(data.get('skip_bad_photos',False)))
             self.filter_month.setChecked(bool(data.get('filter_month',False)))
             self.ordering.setCurrentIndex(max(0,self.ordering.findData(data.get('ordering','chronological'))))
             for k,e in self.parents.items():e.setText(str(data.get('parents',{}).get(k,'')))
@@ -153,15 +156,21 @@ def enhanced_window(Base):
             elif self.action=='cache':self.status.setText(f"Freed {services.bytes_text(result['freed'])}; {result['skipped']} active caches skipped.")
             else:
                 super().on_result(result)
+                if self.action=='export' and getattr(self,'skipped_photos',0):self.status.setText(f'Complete with {self.skipped_photos} damaged photo(s) omitted: {result}. See skip report in export cache.')
                 if self.action=='detect':self.advanced.setChecked(True)
                 if self.action=='scan':
                     self.status.setText(f'{len(self.rows)} media loaded from combined folders; {len(self.issues)} scan notes. Export uses the displayed order.')
             self.refresh_estimate()
 
         def start(self,action,fn):
-            self.elapsed=0;self.fraction=0;self.cached_fraction=0;self.reused=set();self.last_tick=time.monotonic();super().start(action,fn);self.timer.start()
+            self.skipped_photos=0;self.in_preflight=False;self.elapsed=0;self.fraction=0;self.cached_fraction=0;self.reused=set();self.last_tick=time.monotonic();super().start(action,fn);self.timer.start()
 
         def on_progress(self,n,total,text):
+            if text.startswith('SKIPPED unreadable photo:'):self.skipped_photos+=1;self.log.appendPlainText(text)
+            preflight=text.startswith('Preflight ')
+            if getattr(self,'in_preflight',False) and not preflight:
+                self.elapsed=0;self.fraction=0;self.cached_fraction=0;self.last_tick=time.monotonic()
+            self.in_preflight=preflight
             super().on_progress(n,total,text)
             fraction=n/total if total else 0
             if text.startswith('Reusing verified segment'):self.cached_fraction+=max(0,fraction-self.fraction)
@@ -216,7 +225,8 @@ def enhanced_window(Base):
             if not output:return
             self.output_dir.setText(str(Path(output).parent));self.save_preferences()
             size=self.resolution.currentText();seconds=self.seconds.value();zoom=self.zoom.isChecked();mode=self.encoder.currentData()
-            self.start('export',lambda p:core.export(rows,output,size,seconds,zoom,p,encoding_mode=mode))
+            skip=self.skip_bad_photos.isChecked()
+            self.start('export',lambda p:core.export(rows,output,size,seconds,zoom,p,encoding_mode=mode,skip_bad_photos=skip))
 
         def closeEvent(self,event):
             super().closeEvent(event)

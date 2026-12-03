@@ -4,6 +4,32 @@ from unittest.mock import patch,Mock
 from monthly_summary import core,pipeline,job_control
 
 class PipelineTests(unittest.TestCase):
+    def test_bad_photo_skip_is_explicit_and_reports_path(self):
+        with tempfile.TemporaryDirectory() as tmp,patch.dict(core.SIZES,{'small':(128,72)}),patch.object(core,'choose_encoder',return_value='libx264'):
+            root=Path(tmp);rows=self.photos(root)
+            bad=root/'broken.jpg';bad.write_bytes(b'not an image');s=bad.stat()
+            rows.append(dict(rows[0],path=str(bad),size=s.st_size,mtime_ns=s.st_mtime_ns))
+            with self.assertRaisesRegex(ValueError,'broken.jpg'),patch.object(core,'render_one',side_effect=AssertionError('Preflight must block before render')):core.export(rows,root/'strict.mp4','small',1,False)
+            events=[];core.export(rows,root/'continued.mp4','small',1,False,lambda *a:events.append(a),skip_bad_photos=True)
+            self.assertEqual(core.reel.video_stream(core.reel.probe(root/'continued.mp4'))['nb_frames'],'60')
+            self.assertTrue(any('SKIPPED unreadable photo:' in e[2] for e in events))
+            self.assertTrue(list((root/'.monthly-summary-work').glob('*/skipped-photos.json')))
+    def test_preflight_duplicate_selection_and_space_gate(self):
+        from monthly_summary import preflight
+        with tempfile.TemporaryDirectory() as tmp,patch.dict(core.SIZES,{'small':(128,72)}):
+            root=Path(tmp);rows=self.photos(root);work=root/'job';work.mkdir()
+            self.assertEqual(preflight.check(rows+rows,root/'out.mp4','small',1,False,'libx264',work,lambda *a:None),{})
+            disk=Mock(free=101*1024**2)
+            with patch.object(preflight.shutil,'disk_usage',return_value=disk),self.assertRaisesRegex(ValueError,'estimated additional space'):
+                preflight.check(rows,root/'out.mp4','small',30,False,'libx264',work,lambda *a:None)
+
+    def test_preflight_bad_video_blocks_before_render(self):
+        from monthly_summary import preflight
+        with tempfile.TemporaryDirectory() as tmp,patch.dict(core.SIZES,{'small':(128,72)}),patch.object(core,'choose_encoder',return_value='libx264'):
+            root=Path(tmp);rows=self.photos(root);rows[0]['kind']='video';rows[0]['duration']=1
+            with patch.object(core.reel,'probe',return_value={'streams':[{'codec_type':'video','index':0}]}),patch.object(core,'run_ffmpeg',side_effect=RuntimeError('corrupt stream')),patch.object(core,'render_one',side_effect=AssertionError('Must not render')),self.assertRaisesRegex(ValueError,'corrupt stream'):
+                core.export(rows,root/'out.mp4','small',1,False)
+
     def photos(self,root):
         for i,color in enumerate(['red','blue']):core.reel.Image.new('RGB',(64,48),color).save(root/f'2026-10-01_12-00-0{i}.jpg')
         return core.scan([dict(path=str(root),type='camera',kind='photo')],'2026-10')[0]
