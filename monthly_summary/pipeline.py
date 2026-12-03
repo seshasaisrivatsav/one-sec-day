@@ -38,9 +38,9 @@ def prepared_photo(row,w,h,cache_root):
         core.unchanged(row);(folder/'photo.partial.png').replace(target)
     return target
 
-def render_segments(rows,output,size,seconds,zoom,progress,work,encoder,gpu_hdr=False,skip_bad_photos=False,preflight_skipped=None):
+def render_segments(rows,output,size,seconds,zoom,progress,work,encoder,gpu_hdr=False,skip_bad_photos=False,preflight_skipped=None,workers_override=None):
     counts=[max(1,math.ceil((r['duration'] if r['kind']=='video' else seconds)*30-1e-7)) for r in rows]
-    weights=[n/30 for n in counts];total=sum(weights);budget=total+max(1,total*.1)
+    weights=[n/30 for n in counts];total=sum(weights);budget=total
     done=[0.0]*len(rows);guard=threading.RLock();control=job_control.current() or job_control.Control()
     cache=Path(output).parent/'.monthly-summary-clips';cache.mkdir(parents=True,exist_ok=True)
     groups={};skipped=dict(preflight_skipped or {})
@@ -84,7 +84,8 @@ def render_segments(rows,output,size,seconds,zoom,progress,work,encoder,gpu_hdr=
                     try:os.link(target,alias)
                     except OSError:shutil.copy2(target,alias)
             return key
-    workers=2 if encoder in {'h264_nvenc','h264_qsv'} else 1
+    from monthly_summary.tuning import choose_workers
+    workers=workers_override or choose_workers(Path(output).parent,size,encoder)
     with ThreadPoolExecutor(max_workers=workers,thread_name_prefix='media-render') as pool:
         futures=[pool.submit(render,key,indices) for key,indices in groups.items()]
         try:

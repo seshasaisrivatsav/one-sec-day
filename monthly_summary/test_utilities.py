@@ -13,11 +13,11 @@ class FixTests(unittest.TestCase):
    self.assertTrue(run.call_args.kwargs['creationflags'] & subprocess.CREATE_NO_WINDOW)
  def test_timezone_month_rollover(self):
   row=dict(capture_local='2026-01-01T01:00:00+00:00',warnings='',kind='photo')
-  with patch.object(core.reel,'describe',return_value=row):
+  with patch('monthly_summary.media_cache.cached',side_effect=lambda path,policy,produce:produce()),patch.object(core.reel,'describe',return_value=row):
    result=metadata.describe(Path('x.jpg'),'mobile','America/Chicago')
    self.assertEqual(result['capture_local'],'2025-12-31T19:00:00-06:00')
  def test_unknown_offset_keeps_clock(self):
-  with patch.object(core.reel,'describe',return_value=dict(capture_local='2026-08-01T12:00:00',warnings='')):
+  with patch('monthly_summary.media_cache.cached',side_effect=lambda path,policy,produce:produce()),patch.object(core.reel,'describe',return_value=dict(capture_local='2026-08-01T12:00:00',warnings='')):
    self.assertEqual(metadata.describe(Path('x.jpg'),'camera','Asia/Kolkata')['capture_local'],'2026-08-01T12:00:00+05:30')
  def test_crossyear_move_and_escape(self):
   with tempfile.TemporaryDirectory() as tmp:

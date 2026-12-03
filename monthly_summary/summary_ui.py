@@ -54,25 +54,36 @@ def enhanced_window(Base):
             self.open_project_button.clicked.connect(self.open_project);self.save_project_button.clicked.connect(self.save_project)
             self.scan_button.setText('Scan media');self.rename_button.setText('Rename files (optional)');self.export_button.setText('Export monthly video…');self.export_button.setObjectName('primary')
             review=QtWidgets.QHBoxLayout();layout.insertLayout(layout.indexOf(self.table),review)
-            self.search=QtWidgets.QLineEdit();self.search.setPlaceholderText('Filter filenames, dates or flags…');self.search.textChanged.connect(self.filter_rows)
+            self.search=QtWidgets.QLineEdit();self.search.setPlaceholderText('Filter filenames, dates or flags…');self.search_timer=QtCore.QTimer(self);self.search_timer.setSingleShot(True);self.search_timer.setInterval(200);self.search_timer.timeout.connect(self.filter_rows);self.search.textChanged.connect(lambda:self.search_timer.start())
             self.duplicates=QtWidgets.QPushButton('Find exact duplicates');self.duplicates.clicked.connect(self.find_duplicates)
             self.include_all=QtWidgets.QPushButton('Include all');self.include_all.clicked.connect(lambda:self.include_rows(True))
             self.exclude_flags=QtWidgets.QPushButton('Exclude flagged');self.exclude_flags.clicked.connect(lambda:self.include_rows(False,True))
             for widget in [self.search,self.duplicates,self.include_all,self.exclude_flags]:review.addWidget(widget)
-            self.table.setColumnCount(7);self.table.setHorizontalHeaderLabels(['Use','Type / source','Capture time','Filename','Planned name','Flags','Notes'])
-            self.table.setAlternatingRowColors(False);self.table.itemChanged.connect(self.item_changed)
+            from monthly_summary.media_table import MediaModel,MediaFilter,MediaView
+            old=self.table;index=layout.indexOf(old);layout.removeWidget(old);old.deleteLater()
+            self.table=MediaView();self.media_model=MediaModel(self);self.media_filter=MediaFilter(self);self.media_filter.setSourceModel(self.media_model);self.table.setModel(self.media_filter)
+            self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows);self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+            self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Interactive);self.table.horizontalHeader().setStretchLastSection(True)
+            for col,width in enumerate([50,130,220,240,240,150,300]):self.table.setColumnWidth(col,width)
+            layout.insertWidget(index,self.table,1);self.media_model.dataChanged.connect(lambda *args:(self.refresh_estimate(),self.update_buttons()))
             self.estimate_label=QtWidgets.QLabel();self.estimate_label.setWordWrap(True);layout.insertWidget(layout.indexOf(self.settings),self.estimate_label)
             outbar=QtWidgets.QHBoxLayout();layout.insertLayout(layout.indexOf(self.settings),outbar)
             self.output_dir=QtWidgets.QLineEdit(str(Path.home()/'Videos'));browse=QtWidgets.QPushButton('Output folder…');browse.clicked.connect(lambda:self.browse(self.output_dir))
-            self.cache_button=QtWidgets.QPushButton('Clear completed cache…');self.cache_button.clicked.connect(self.clear_cache)
+            self.cache_button=QtWidgets.QPushButton('Retry cleanup');self.cache_button.clicked.connect(self.clear_cache)
             outbar.addWidget(self.output_dir,1);outbar.addWidget(browse);outbar.addWidget(self.cache_button);self.output_browse=browse
+            workbar=QtWidgets.QHBoxLayout();layout.insertLayout(layout.indexOf(self.settings),workbar)
+            self.working_dir=QtWidgets.QLineEdit();self.working_dir.setPlaceholderText('Working folder: same as output (or select an SSD)')
+            self.work_browse=QtWidgets.QPushButton('Working folder...');self.work_browse.clicked.connect(lambda:self.browse(self.working_dir))
+            self.recovery_button=QtWidgets.QPushButton('Resume / discard...');self.recovery_button.clicked.connect(self.recovery_dialog)
+            workbar.addWidget(self.working_dir,1);workbar.addWidget(self.work_browse);workbar.addWidget(self.recovery_button)
+            self.tune_button=QtWidgets.QPushButton('Tune render speed');self.tune_button.clicked.connect(self.tune_speed);workbar.addWidget(self.tune_button)
             self.metrics=QtWidgets.QLabel('');layout.insertWidget(layout.indexOf(self.progress)+1,self.metrics)
             self.timer=QtCore.QTimer(self);self.timer.setInterval(1000);self.timer.timeout.connect(self.tick)
             self.elapsed=0;self.fraction=0;self.reused=set();self.last_tick=time.monotonic()
             self.preferences_timer=QtCore.QTimer(self);self.preferences_timer.setSingleShot(True);self.preferences_timer.timeout.connect(self.save_preferences)
             for e,_,_ in self.folders:e.textChanged.connect(self.changed)
             for e in self.parents.values():e.textChanged.connect(self.changed)
-            for signal in [self.month.dateChanged,self.filter_month.toggled,self.ordering.currentIndexChanged,self.recursive.toggled,self.modified_fallback.toggled,self.advanced.toggled,self.resolution.currentTextChanged,self.seconds.valueChanged,self.zoom.toggled,self.skip_bad_photos.toggled,self.encoder.currentIndexChanged,self.output_dir.textChanged]:signal.connect(self.changed)
+            for signal in [self.month.dateChanged,self.filter_month.toggled,self.ordering.currentIndexChanged,self.recursive.toggled,self.modified_fallback.toggled,self.advanced.toggled,self.resolution.currentTextChanged,self.seconds.valueChanged,self.zoom.toggled,self.skip_bad_photos.toggled,self.encoder.currentIndexChanged,self.output_dir.textChanged,self.working_dir.textChanged]:signal.connect(self.changed)
             try:self.restore_settings(services.load_preferences())
             except (ValueError,TypeError,AttributeError):self.log.appendPlainText('Some saved settings were invalid; using defaults.')
             self.ready=True;self.update_buttons();self.refresh_estimate()
@@ -80,9 +91,10 @@ def enhanced_window(Base):
             scroll=QtWidgets.QScrollArea();scroll.setWidgetResizable(True);self.tabs.removeTab(0);scroll.setWidget(root);self.tabs.insertTab(0,scroll,'Monthly Summary');self.tabs.setCurrentIndex(0)
 
         def settings_data(self):
-            return dict(parents={k:e.text() for k,e in self.parents.items()},folders=[e.text() for e,_,_ in self.folders],advanced=self.advanced.isChecked(),month=self.month.date().toString('yyyy-MM'),filter_month=self.filter_month.isChecked(),ordering=self.ordering.currentData(),recursive=self.recursive.isChecked(),fallback=self.modified_fallback.isChecked(),resolution=self.resolution.currentText(),seconds=self.seconds.value(),zoom=self.zoom.isChecked(),encoder=self.encoder.currentData(),output_dir=self.output_dir.text(),skip_bad_photos=self.skip_bad_photos.isChecked())
+            return dict(parents={k:e.text() for k,e in self.parents.items()},folders=[e.text() for e,_,_ in self.folders],advanced=self.advanced.isChecked(),month=self.month.date().toString('yyyy-MM'),filter_month=self.filter_month.isChecked(),ordering=self.ordering.currentData(),recursive=self.recursive.isChecked(),fallback=self.modified_fallback.isChecked(),resolution=self.resolution.currentText(),seconds=self.seconds.value(),zoom=self.zoom.isChecked(),encoder=self.encoder.currentData(),output_dir=self.output_dir.text(),skip_bad_photos=self.skip_bad_photos.isChecked(),working_dir=self.working_dir.text())
 
         def restore_settings(self,data):
+            self.working_dir.setText(str(data.get('working_dir','')))
             self.skip_bad_photos.setChecked(bool(data.get('skip_bad_photos',False)))
             self.filter_month.setChecked(bool(data.get('filter_month',False)))
             self.ordering.setCurrentIndex(max(0,self.ordering.findData(data.get('ordering','chronological'))))
@@ -109,7 +121,7 @@ def enhanced_window(Base):
             super().update_buttons()
             if not self.ready:return
             busy=self.job is not None
-            for widget in [self.source_panel,self.table,self.open_project_button,self.save_project_button,self.duplicates,self.include_all,self.exclude_flags,self.output_dir,self.output_browse,self.cache_button]:widget.setEnabled(not busy)
+            for widget in [self.source_panel,self.table,self.open_project_button,self.save_project_button,self.duplicates,self.include_all,self.exclude_flags,self.output_dir,self.output_browse,self.cache_button,self.working_dir,self.work_browse,self.recovery_button,self.tune_button]:widget.setEnabled(not busy)
             self.export_button.setEnabled(not busy and (bool(services.selected(self.rows)) or (not self.rows and (any(e.text().strip() for e in self.parents.values()) or any(e.text().strip() for e,_,_ in self.folders)))))
 
         def scan(self):
@@ -119,22 +131,10 @@ def enhanced_window(Base):
             self.rows=[];self.populate();self.start('scan',lambda p:core.scan(sources,month,True,p,modified_fallback=fallback,filename_dates=True,ordering=ordering))
 
         def populate(self):
-            self.table.blockSignals(True);self.table.setRowCount(len(self.rows))
-            for i,row in enumerate(self.rows):
-                values=['',row['kind']+' / '+row['source'],services.timestamp(row['capture_local']),Path(row['path']).name,row['proposed_name'],', '.join(services.flags(row)),row.get('warnings','')]
-                for col,value in enumerate(values):
-                    item=QtWidgets.QTableWidgetItem(value);item.setToolTip(row['path']+'\n'+row['capture_local']+'\n'+str(row.get('duplicate_of','')))
-                    if col==0:item.setFlags(item.flags()|QtCore.Qt.ItemIsUserCheckable);item.setCheckState(QtCore.Qt.Checked if row.get('included',True) else QtCore.Qt.Unchecked)
-                    self.table.setItem(i,col,item)
-            self.table.blockSignals(False)
+            self.media_model.load(self.rows)
             if self.ready:self.filter_rows();self.refresh_estimate();self.update_buttons()
 
-        def item_changed(self,item):
-            if item.column()==0 and item.row()<len(self.rows):self.rows[item.row()]['included']=item.checkState()==QtCore.Qt.Checked;self.refresh_estimate();self.update_buttons()
-
-        def filter_rows(self,*args):
-            query=self.search.text().lower()
-            for i,row in enumerate(self.rows):self.table.setRowHidden(i,query not in (' '.join(str(v) for v in row.values())+' '.join(services.flags(row))).lower())
+        def filter_rows(self,*args):self.media_filter.search_text(self.search.text())
 
         def include_rows(self,value,flagged=False):
             for row in self.rows:
@@ -145,6 +145,9 @@ def enhanced_window(Base):
             e=services.estimate(self.rows,self.resolution.currentText(),self.seconds.value());free=''
             try:free=' · Free space: '+services.bytes_text(shutil.disk_usage(self.output_dir.text()).free)
             except OSError:pass
+            if self.working_dir.text().strip():
+                try:free+=' | Working drive free: '+services.bytes_text(shutil.disk_usage(self.working_dir.text()).free)
+                except OSError:free+=' | Working folder not yet available'
             self.estimate_label.setText(f"2  ·  Review: {e['videos']} videos + {e['photos']} photos selected · Duration {services.duration(e['seconds'])}\nApproximate output {services.bytes_text(e['low'])}–{services.bytes_text(e['high'])} · Working space ~{services.bytes_text(e['working'])}{free}")
 
         def find_duplicates(self):self.start('duplicates',lambda p:services.find_duplicates(self.rows,p))
@@ -153,25 +156,28 @@ def enhanced_window(Base):
             if self.action=='duplicates':
                 for row in self.rows:row.pop('duplicate_of',None);row.update({'duplicate_of':result[row['path']]} if row['path'] in result else {})
                 self.populate();self.status.setText(f'{len(result)} exact duplicates flagged. Review checkboxes before export.')
-            elif self.action=='cache':self.status.setText(f"Freed {services.bytes_text(result['freed'])}; {result['skipped']} active caches skipped.")
+            elif self.action=='tune':self.status.setText(f"Tuning complete: {result['workers']} worker(s), {result['encoder']}. Synthetic sample; actual media may differ.")
+            elif self.action=='cache':self.status.setText('Cleanup complete. Interrupted recovery data preserved where necessary.')
             else:
                 super().on_result(result)
                 if self.action=='export' and getattr(self,'skipped_photos',0):self.status.setText(f'Complete with {self.skipped_photos} damaged photo(s) omitted: {result}. See skip report in app runtime/export-reports.')
+                if self.action=='export' and getattr(self,'cleanup_warning',''):self.status.setText('Completed - cleanup needs attention. '+self.cleanup_warning)
                 if self.action=='detect':self.advanced.setChecked(True)
                 if self.action=='scan':
                     self.status.setText(f'{len(self.rows)} media loaded from combined folders; {len(self.issues)} scan notes. Export uses the displayed order.')
             self.refresh_estimate()
 
         def start(self,action,fn):
-            self.skipped_photos=0;self.in_preflight=False;self.elapsed=0;self.fraction=0;self.cached_fraction=0;self.reused=set();self.last_tick=time.monotonic();super().start(action,fn);self.timer.start()
+            self.phase='Starting';self.cleanup_warning='';self.skipped_photos=0;self.in_preflight=False;self.elapsed=0;self.fraction=0;self.cached_fraction=0;self.reused=set();self.last_tick=time.monotonic();super().start(action,fn);self.timer.start()
 
         def on_progress(self,n,total,text):
             if text.startswith('SKIPPED unreadable photo:'):self.skipped_photos+=1;self.log.appendPlainText(text)
-            if text.startswith('Cleanup '):self.log.appendPlainText(text)
+            if text.startswith('Cleanup '):self.cleanup_warning=text;self.log.appendPlainText(text)
             preflight=text.startswith('Preflight ')
-            if getattr(self,'in_preflight',False) and not preflight:
+            phase='Validating' if preflight else 'Joining' if text.startswith('Joining') else 'Copying' if text.startswith('Copying') else 'Verifying copy' if text.startswith('Verifying copied') else 'Cleanup' if text.startswith(('Cleaning','Cleanup')) else 'Complete' if text.startswith('Complete:') else 'Rendering' if text.startswith(('[h264','[libx','Rendered','Reusing')) else getattr(self,'phase','Starting')
+            if phase!=getattr(self,'phase','Starting'):
                 self.elapsed=0;self.fraction=0;self.cached_fraction=0;self.last_tick=time.monotonic()
-            self.in_preflight=preflight
+            self.phase=phase;self.in_preflight=preflight
             super().on_progress(n,total,text)
             fraction=n/total if total else 0
             if text.startswith('Reusing verified segment'):self.cached_fraction+=max(0,fraction-self.fraction)
@@ -185,15 +191,47 @@ def enhanced_window(Base):
             self.last_tick=now
             rendered=self.fraction-getattr(self,'cached_fraction',0)
             remaining=services.duration(self.elapsed*(1-self.fraction)/rendered) if self.elapsed>5 and rendered>.03 and self.fraction<1 else ('0:00:00' if self.fraction>=1 else 'Estimating…')
-            self.metrics.setText(f'Active time {services.duration(self.elapsed)} · Approx. remaining {remaining} · {len(self.reused)} segments reused')
+            self.metrics.setText(f"{getattr(self,'phase','Starting')} | Active time {services.duration(self.elapsed)} · Approx. remaining {remaining} · {len(self.reused)} segments reused")
 
         def on_finished(self):self.tick();self.timer.stop();super().on_finished()
 
+        def tune_speed(self):
+            from monthly_summary.tuning import benchmark
+            directory=self.working_dir.text().strip() or self.output_dir.text();size=self.resolution.currentText()
+            self.start('tune',lambda p:benchmark(directory,size,p))
+
         def clear_cache(self):
-            try:amount=sum(size for _,size in services.completed_caches(self.output_dir.text()))
-            except OSError as e:QtWidgets.QMessageBox.warning(self,'Cache unavailable',str(e));return
-            if QtWidgets.QMessageBox.question(self,'Clear completed cache',f'Completed cache: {services.bytes_text(amount)}. Clear it? Interrupted jobs and exported videos are preserved.')==QtWidgets.QMessageBox.Yes:
-                directory=self.output_dir.text();self.start('cache',lambda p:services.clear_completed(directory,p))
+            from monthly_summary.cleanup import output_lock,clear_successful
+            directory=self.working_dir.text().strip() or self.output_dir.text()
+            def run(progress):
+                with output_lock(directory):return clear_successful(directory)
+            self.start('cache',run)
+
+        def recovery_dialog(self):
+            from monthly_summary import recovery
+            from datetime import datetime
+            directory=self.working_dir.text().strip() or self.output_dir.text()
+            try:jobs=recovery.jobs(directory)
+            except (OSError,ValueError) as error:QtWidgets.QMessageBox.warning(self,'Recovery',str(error));return
+            dialog=QtWidgets.QDialog(self);dialog.setWindowTitle('Recovery jobs - '+directory);dialog.resize(850,400);box=QtWidgets.QVBoxLayout(dialog)
+            box.addWidget(QtWidgets.QLabel('Job sizes exclude shared caches. Discard removes recovery data, never source media or exported videos.'))
+            listing=QtWidgets.QListWidget();box.addWidget(listing)
+            for job in jobs:listing.addItem(('Completed' if job['complete'] else 'Interrupted')+' | '+datetime.fromtimestamp(job['modified']).strftime('%Y-%m-%d %H:%M')+' | '+services.bytes_text(job['bytes'])+' | '+str(len(job['manifest']['files']))+' media | '+job['request'].get('output','Choose destination on resume'))
+            buttons=QtWidgets.QHBoxLayout();box.addLayout(buttons);resume=QtWidgets.QPushButton('Resume');discard=QtWidgets.QPushButton('Discard');buttons.addWidget(resume);buttons.addWidget(discard)
+            def selected():return jobs[listing.currentRow()] if 0<=listing.currentRow()<len(jobs) else None
+            def resume_job():
+                job=selected()
+                if not job:return
+                m=job['manifest'];request=job['request'];output=request.get('output','')
+                if not output or Path(output).exists():output,_=QtWidgets.QFileDialog.getSaveFileName(dialog,'Resume export',str(Path(self.output_dir.text())/'resumed_summary.mp4'),'MP4 (*.mp4)')
+                if not output:return
+                dialog.accept();self.start('export',lambda p:core.export(m['files'],output,m['size'],m['photo_seconds'],m['zoom'],p,encoding_mode=request.get('encoding_mode','auto'),skip_bad_photos=request.get('skip_bad_photos',False),working_dir=directory))
+            def discard_job():
+                job=selected()
+                if not job:return
+                if QtWidgets.QMessageBox.question(dialog,'Discard recovery data','Discard this job? Its completed segments will need to be rendered again.')!=QtWidgets.QMessageBox.Yes:return
+                dialog.accept();self.start('cache',lambda p:recovery.discard(directory,job['folder']))
+            resume.clicked.connect(resume_job);discard.clicked.connect(discard_job);dialog.exec()
 
         def save_project(self):
             path,_=QtWidgets.QFileDialog.getSaveFileName(self,'Save project','monthly-summary.json','Project (*.json)')
@@ -227,7 +265,8 @@ def enhanced_window(Base):
             self.output_dir.setText(str(Path(output).parent));self.save_preferences()
             size=self.resolution.currentText();seconds=self.seconds.value();zoom=self.zoom.isChecked();mode=self.encoder.currentData()
             skip=self.skip_bad_photos.isChecked()
-            self.start('export',lambda p:core.export(rows,output,size,seconds,zoom,p,encoding_mode=mode,skip_bad_photos=skip))
+            working=self.working_dir.text().strip() or None
+            self.start('export',lambda p:core.export(rows,output,size,seconds,zoom,p,encoding_mode=mode,skip_bad_photos=skip,working_dir=working))
 
         def closeEvent(self,event):
             super().closeEvent(event)

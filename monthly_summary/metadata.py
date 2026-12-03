@@ -6,7 +6,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from monthly_summary import core
 
-def describe(path, source, timezone_override=None,modified_fallback=False):
+def _describe(path, source, timezone_override=None,modified_fallback=False):
     zone=ZoneInfo(timezone_override) if timezone_override else None
     config=core.apply_profile(dict(type=source,timezone='America/Chicago',video_clock='utc' if source=='mobile' else 'local'))
     if path.suffix.lower() in core.reel.RAW:
@@ -48,3 +48,9 @@ def describe(path, source, timezone_override=None,modified_fallback=False):
         row['warnings']=' | '.join(x for x in (row.get('warnings',''),note) if x)
         row['day']=row['capture_local'][:10]
     return row
+
+
+def describe(path,source,timezone_override=None,modified_fallback=False):
+    from monthly_summary.media_cache import cached
+    policy=dict(version=1,source=source,timezone=timezone_override,fallback=modified_fallback,profile=core.apply_profile(dict(type=source,timezone='America/Chicago',video_clock='utc' if source=='mobile' else 'local')))
+    return cached(path,policy,lambda:_describe(path,source,timezone_override,modified_fallback))

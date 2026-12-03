@@ -42,3 +42,9 @@ class CleanupTests(unittest.TestCase):
             core.export(rows,root/'movie.mp4','small',1,False)
             self.assertTrue(photo.exists());self.assertTrue((root/'movie.mp4').exists())
             self.assertFalse(list(root.glob('.monthly-summary-*')))
+
+    def test_rejected_export_creates_no_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);out=root/'existing.mp4';out.write_bytes(b'keep')
+            with self.assertRaises(ValueError):core.export([{}],out)
+            self.assertFalse(list(root.glob('.monthly-summary-*')))

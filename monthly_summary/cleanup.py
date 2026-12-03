@@ -18,7 +18,7 @@ def safe_directory(path,parent):
 
 def clear_successful(output_dir):
     """Caller holds output_lock. Preserve interrupted jobs and their shared cache."""
-    parent=Path(output_dir).resolve();roots=[];jobs=[];incomplete=False
+    parent=Path(output_dir).resolve();roots=[];jobs=[];empty=[];incomplete=False
     for name in ('.monthly-summary-work','.monthly-summary-clips','.monthly-summary-photos'):
         root=parent/name
         if not root.exists():continue
@@ -30,12 +30,17 @@ def clear_successful(output_dir):
                 if not item.is_file() or item.is_symlink():raise ValueError('Unexpected cache contents: '+str(item))
             if name=='.monthly-summary-work':
                 marker=folder/'completed.json'
-                if not marker.exists():incomplete=True;continue
-                info=json.loads(marker.read_text());output=Path(info['output'])
-                if output.resolve().parent!=parent or not output.is_file() or output.stat().st_size!=info['bytes']:
+                if not marker.exists():
+                    if all(p.name in {'export.lock','request.json'} for p in folder.iterdir()):empty.append(folder)
+                    else:incomplete=True
+                    continue
+                info=json.loads(marker.read_text())
+                if not isinstance(info,dict) or not {'output','bytes'}<=info.keys():raise ValueError('Invalid completion record: '+str(marker))
+                output=Path(info['output'])
+                if not output.is_absolute() or not output.is_file() or output.stat().st_size!=info['bytes']:
                     raise ValueError('Completed output is missing or changed; preserving cache: '+str(folder))
                 jobs.append(folder)
-    targets=list(jobs)
+    targets=list(jobs)+empty
     if not incomplete:
         for root in roots:
             if root.name!='.monthly-summary-work':targets.extend(root.iterdir())
@@ -44,7 +49,7 @@ def clear_successful(output_dir):
         for folder in sorted(targets):locks.enter_context(core.export_lock(folder))
         for folder in jobs:
             report=runtime_dir()/'export-reports'/folder.name;report.mkdir(parents=True,exist_ok=True)
-            for name in ('manifest.json','preflight.json','skipped-photos.json','completed.json'):
+            for name in ('request.json','manifest.json','preflight.json','skipped-photos.json','completed.json'):
                 if (folder/name).exists():shutil.copy2(folder/name,report/name)
         removed=0
         for folder in targets:

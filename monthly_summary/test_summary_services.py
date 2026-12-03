@@ -49,7 +49,7 @@ class ServicesTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 p=Path(tmp)/'Screenshot.jpg';p.write_bytes(b'abc');window.rows=[self.row(p)];window.populate()
                 self.assertTrue(window.export_button.isEnabled())
-                window.table.item(0,0).setCheckState(QtCore.Qt.Unchecked)
+                window.media_model.setData(window.media_model.index(0,0),QtCore.Qt.Unchecked,QtCore.Qt.CheckStateRole)
                 self.assertFalse(window.rows[0]['included']);self.assertFalse(window.export_button.isEnabled())
                 window.parents['mobile'].setText(tmp);window.seconds.setValue(7)
                 settings=window.settings_data();window.restore_settings(settings)

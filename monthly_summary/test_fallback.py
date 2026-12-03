@@ -14,7 +14,7 @@ class FallbackTests(unittest.TestCase):
    self.assertEqual(row['capture_local'],'2026-07-21T11:03:44-05:00');self.assertIn('DATE MODIFIED FALLBACK',row['warnings'])
    self.assertEqual(metadata.describe(p,'camera','UTC',True)['capture_local'],'2026-07-21T16:03:44+00:00')
  def test_capture_date_wins(self):
-  with patch.object(core.reel,'describe',return_value=dict(capture_local='2026-01-01T12:00:00',warnings='',date_source='EXIF')):
+  with patch('monthly_summary.media_cache.cached',side_effect=lambda path,policy,produce:produce()),patch.object(core.reel,'describe',return_value=dict(capture_local='2026-01-01T12:00:00',warnings='',date_source='EXIF')):
    row=metadata.describe(Path('not-on-disk.jpg'),'camera',modified_fallback=True)
    self.assertEqual(row['date_source'],'EXIF');self.assertNotIn('FALLBACK',row['warnings'])
  def test_bad_media_still_rejected(self):

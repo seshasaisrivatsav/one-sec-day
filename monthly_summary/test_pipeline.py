@@ -54,7 +54,7 @@ class PipelineTests(unittest.TestCase):
             with patch.object(core,'render_one',side_effect=render),patch.object(core,'valid_segment',return_value=True):
                 segments,counts=pipeline.render_segments(rows,root/'out.mp4','1080p',1,False,lambda *a:events.append(a),work,'h264_nvenc')
             self.assertEqual(peak,2);self.assertEqual(len(segments),4)
-            self.assertEqual(events[-1][0],4);self.assertEqual(events[-1][1],5)
+            self.assertEqual(events[-1][0],4);self.assertEqual(events[-1][1],4)
             self.assertEqual([e[0] for e in events],sorted(e[0] for e in events))
     def test_control_handles_multiple_processes(self):
         c=job_control.Control();a=Mock();b=Mock();a.poll.return_value=None;b.poll.return_value=None

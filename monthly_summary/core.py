@@ -1,8 +1,8 @@
 """Capture-date rename planning and full-length monthly rendering."""
 import argparse
 from datetime import datetime
-import json, math, os, re, subprocess, sys, uuid, hashlib
-from contextlib import contextmanager
+import json, math, os, re, subprocess, sys, uuid, hashlib, shutil, time
+from contextlib import contextmanager,ExitStack
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from monthly_summary.paths import runtime_dir
@@ -33,8 +33,9 @@ def scan(sources,month,recursive=False,progress=lambda *a:None,timezone_override
                 if path.suffix.lower() not in extensions or key in seen: continue
                 seen.add(key);files.append((path,source))
     rows=[];issues=[];excluded=0;found_months=set()
-    for i,(path,source) in enumerate(files):
-        progress(i,len(files),'Reading '+path.name)
+    def read_one(item):
+        path,source=item
+        job_control.checkpoint()
         try:
             detected=source['type']; detection_note=''
             try:
@@ -62,12 +63,22 @@ def scan(sources,month,recursive=False,progress=lambda *a:None,timezone_override
                 record.update(capture_local=stamp.isoformat(),day=stamp.date().isoformat(),date_source='timestamp filename')
             captured=reel.parse_time(record['capture_local'])
             if not captured: raise ValueError('No trustworthy capture date; filesystem dates are not used.')
-            found_months.add(captured.strftime('%Y-%m'))
-            if month and captured.strftime('%Y-%m')!=month:excluded+=1;continue
+            if month and captured.strftime('%Y-%m')!=month:return ('excluded',captured.strftime('%Y-%m'))
             stamp=captured.strftime('%Y-%m-%d_%H-%M-%S');stat=path.stat()
             name=path.name if re.fullmatch(re.escape(stamp)+r'(?:_\d+)?',path.stem) else stamp+path.suffix.lower()
-            record.update(proposed_name=name,size=stat.st_size,mtime_ns=stat.st_mtime_ns);rows.append(record)
-        except Exception as e: issues.append(dict(path=str(path),reason=str(e)))
+            record.update(proposed_name=name,size=stat.st_size,mtime_ns=stat.st_mtime_ns);return ('row',record)
+        except job_control.Cancelled:raise
+        except Exception as e:return ('issue',dict(path=str(path),reason=str(e)))
+    from concurrent.futures import ThreadPoolExecutor
+    control=job_control.current() or job_control.Control()
+    def worker(item):
+        with job_control.active(control):return read_one(item)
+    with ThreadPoolExecutor(max_workers=2,thread_name_prefix='media-scan') as pool:
+        for i,(kind,value) in enumerate(pool.map(worker,files)):
+            job_control.checkpoint();progress(i+1,len(files),'Reading '+files[i][0].name)
+            if kind=='row':rows.append(value);found_months.add(value['capture_local'][:7])
+            elif kind=='excluded':excluded+=1;found_months.add(value)
+            else:issues.append(value)
     reserved={str(p).casefold() for p,_ in files}
     for row in rows:
         p=Path(row['path']);candidate=p.with_name(row['proposed_name']);base=candidate.stem;counter=1
@@ -101,6 +112,7 @@ def rename(rows,journal,progress=lambda *a:None):
 def run_ffmpeg(args,folder,duration,progress):
     job_control.checkpoint();control=job_control.current()
     log=Path(folder)/'ffmpeg.log'
+    last_space_check=0
     with log.open('ab') as errors:
         proc=subprocess.Popen([reel.tool('ffmpeg'),'-hide_banner','-nostdin','-v','error','-progress','pipe:1','-nostats',*map(str,args)],cwd=folder,stdout=subprocess.PIPE,stderr=errors,text=True,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         try:
@@ -108,6 +120,9 @@ def run_ffmpeg(args,folder,duration,progress):
             job_control.checkpoint()
             for line in proc.stdout:
                 job_control.checkpoint()
+                if time.monotonic()-last_space_check>5:
+                    last_space_check=time.monotonic()
+                    if shutil.disk_usage(folder).free<100*1024**2:raise RuntimeError('Working drive is nearly full; completed segments retained for retry.')
                 if line.startswith('out_time_us='):
                     try: progress(min(1,max(0,int(line.split('=')[1])/1e6/duration)))
                     except ValueError: pass
@@ -177,21 +192,32 @@ def valid_segment(path,frames,size):
                 and s.get('avg_frame_rate')=='30/1' and abs(float(s['duration'])-frames/30)<.04)
     except Exception:return False
 
-def export(rows,output,size='4K',photo_seconds=5,zoom=True,progress=lambda *a:None,encoding_mode='auto',skip_bad_photos=False,cleanup_on_success=True):
+def export(rows,output,size='4K',photo_seconds=5,zoom=True,progress=lambda *a:None,encoding_mode='auto',skip_bad_photos=False,cleanup_on_success=True,working_dir=None):
     if not rows:raise ValueError('No media in this month.')
     output=Path(output).resolve()
+    if size not in SIZES:raise ValueError('Invalid output resolution.')
+    if not 1<=photo_seconds<=30:raise ValueError('Photo duration must be 1-30 seconds.')
+    if encoding_mode not in {'auto','auto_hdr','cpu'}:raise ValueError('Invalid encoder mode.')
+    if output.exists():raise ValueError('Output already exists; choose a new filename.')
+    if output.suffix.lower()!='.mp4':raise ValueError('Choose an MP4 output filename.')
     # Changes to sources, captions, ordering or render settings invalidate the cache.
     fingerprint=dict(version=3,files=rows,size=size,photo_seconds=photo_seconds,zoom=zoom,encoding_mode=encoding_mode)
     key=hashlib.sha256(json.dumps(fingerprint,sort_keys=True).encode()).hexdigest()
     from monthly_summary.cleanup import output_lock,clear_successful
-    with output_lock(output.parent):
-        work=output.parent/'.monthly-summary-work'/key;work.mkdir(parents=True,exist_ok=True)
+    cache_root=Path(working_dir).resolve() if working_dir else output.parent
+    from monthly_summary.summary_services import estimate
+    if cache_root!=output.parent and output.parent.exists() and size in {'4K','2K','1080p'}:
+        if shutil.disk_usage(output.parent).free<estimate(rows,size,photo_seconds)['high']+100*1024**2:raise ValueError('Final output drive has insufficient estimated space.')
+    with ExitStack() as locks:
+        for root in sorted({output.parent,cache_root}):locks.enter_context(output_lock(root))
+        work=cache_root/'.monthly-summary-work'/key;work.mkdir(parents=True,exist_ok=True)
         with export_lock(work):
-            result=_export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode,skip_bad_photos)
+            reel.write_json(work/'request.json',dict(output=str(output),working_dir=str(cache_root),encoding_mode=encoding_mode,skip_bad_photos=skip_bad_photos))
+            result=_export(rows,cache_root/output.name,size,photo_seconds,zoom,progress,work,encoding_mode,skip_bad_photos,destination=output)
         if cleanup_on_success:
             progress(1,1,'Cleaning completed export temporary files...')
             try:
-                cleaned=clear_successful(output.parent)
+                cleaned=clear_successful(cache_root)
                 if cleaned['interrupted_jobs_preserved']:progress(1,1,'Cleanup notice: interrupted jobs and their shared recovery caches were preserved.')
             except (OSError,ValueError,RuntimeError) as error:
                 progress(1,1,'Cleanup warning: video completed, but some temporary files remain: '+str(error))
@@ -204,7 +230,8 @@ def render_one(row,size,photo_seconds,zoom,progress,work,encoder,gpu_hdr=False):
     for i,row in enumerate(rows):
         unchanged(row);duration=float(row['duration']) if row['kind']=='video' else photo_seconds
         frames=max(1,math.ceil(duration*30-1e-7));duration=frames/30;counts.append(frames)
-        step=lambda f:progress(i+f,len(rows)+1,f'[{encoder}] Exporting {i+1}/{len(rows)}: {Path(row["path"]).name}')
+        started=time.monotonic()
+        step=lambda f:progress(i+f,len(rows)+1,f'[{encoder}] Exporting {i+1}/{len(rows)}: {Path(row["path"]).name} | {f*duration/max(.01,time.monotonic()-started):.1f}x realtime')
         target=work/f'{i:05}.mov';segments.append(target)
         if target.exists() and valid_segment(target,frames,size):
             progress(i+1,len(rows)+1,f'Reusing verified segment {i+1}/{len(rows)}: {Path(row["path"]).name}')
@@ -213,7 +240,8 @@ def render_one(row,size,photo_seconds,zoom,progress,work,encoder,gpu_hdr=False):
         step(0);caption,cx,cy=caption_image(timestamp(row['capture_local']),w,h);caption.save(work/'caption.png')
         args=['-y','-filter_complex_threads',str(render_threads()),'-threads',str(render_threads())];color='';hardware_decode=False
         if row['kind']=='video':
-            info=reel.probe(row['path']);stream=reel.video_stream(info);transfer=stream.get('color_transfer')
+            from monthly_summary.media_cache import probe
+            info=probe(row['path']);stream=reel.video_stream(info);transfer=stream.get('color_transfer')
             if transfer in {'smpte2084','arib-std-b67'}: color='zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=limited,'
             elif stream.get('color_primaries')=='bt2020': raise ValueError('Export an SDR copy of this wide-gamut clip: '+row['path'])
             hardware_decode=(encoder=='h264_nvenc' and stream.get('codec_name') in {'h264','hevc','av1','vp9'} and stream.get('pix_fmt') in {'yuv420p','yuv420p10le','nv12','p010le'})
@@ -266,7 +294,7 @@ def render_one(row,size,photo_seconds,zoom,progress,work,encoder,gpu_hdr=False):
         partial_segment.replace(target)
     return segments[0]
 
-def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode,skip_bad_photos=False):
+def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode,skip_bad_photos=False,destination=None):
     if not rows: raise ValueError('No media in this month.')
     if not 1<=photo_seconds<=30: raise ValueError('Photo duration must be 1–30 seconds.')
     output=Path(output).resolve()
@@ -288,14 +316,16 @@ def _export(rows,output,size,photo_seconds,zoom,progress,work,encoding_mode,skip
     if not segments:raise ValueError('No readable media remains to export. See skipped-photos.json in the export cache.')
     listing=work/'concat.txt';listing.write_text(''.join(f"file '{p.name}'\n" for p in segments),encoding='ascii')
     partial=work/'combined.mp4';total=sum(counts)/30
-    run_ffmpeg(['-y','-f','concat','-safe','1','-i',listing.name,'-map','0:v:0','-map','0:a:0','-c:v','copy','-video_track_timescale','30000','-c:a','aac','-b:a','192k','-movflags','+faststart',partial],work,total,lambda f:progress(total+f*max(1,total*.1),total+max(1,total*.1),'Joining and verifying monthly video'))
+    run_ffmpeg(['-y','-f','concat','-safe','1','-i',listing.name,'-map','0:v:0','-map','0:a:0','-c:v','copy','-video_track_timescale','30000','-c:a','aac','-b:a','192k','-movflags','+faststart',partial],work,total,lambda f:progress(f,1,'Joining and verifying monthly video'))
     stream=reel.video_stream(reel.probe(partial))
     if int(stream.get('nb_frames',0))!=sum(counts) or abs(float(stream['duration'])-total)>.04: raise RuntimeError('Final frame-count or duration check failed')
     if output.exists(): raise ValueError('Output appeared during export; refusing overwrite.')
     job_control.checkpoint()
-    partial.rename(output)
-    reel.write_json(work/'completed.json',dict(output=str(output),bytes=output.stat().st_size))
-    return str(output)
+    from monthly_summary.publication import publish
+    destination=Path(destination) if destination else output
+    publish(partial,destination,progress)
+    reel.write_json(work/'completed.json',dict(output=str(destination),bytes=destination.stat().st_size))
+    return str(destination)
 
 def cli():
     p=argparse.ArgumentParser();p.add_argument('--folder',required=True);p.add_argument('--source',choices=['mobile','camera','auto'],required=True);p.add_argument('--kind',choices=['photo','video','auto'],required=True);p.add_argument('--month',default='');p.add_argument('--recursive',action='store_true');p.add_argument('--apply',action='store_true')
